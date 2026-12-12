@@ -39,8 +39,20 @@ import (
 
 type fakeDriver struct {
 	mu      sync.Mutex
-	devs    map[string]agentv1.DeviceState
-	created int
+	devs      map[string]agentv1.DeviceState
+	created   int
+	passwords []string // SetPassword calls: "user:password"
+}
+
+func (f *fakeDriver) SetPassword(_ context.Context, s *agentv1.DeviceSpec) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.devs[s.DeviceId] != agentv1.DeviceState_DEVICE_STATE_RUNNING {
+		return errors.New("not running")
+	}
+	u, pw := driver.Credentials(s)
+	f.passwords = append(f.passwords, u+":"+pw)
+	return nil
 }
 
 func (f *fakeDriver) Name() string { return "fake" }
@@ -243,7 +255,7 @@ func TestEnrollConnectReconcileForward(t *testing.T) {
 
 	select {
 	case h := <-dash.hello:
-		if len(h.Capabilities.GetDrivers()) != 1 || h.Capabilities.Drivers[0].Name != "fake" {
+		if len(h.Capabilities.GetDrivers()) != 1 || h.Capabilities.Drivers[0].Name != "fake" || !h.Capabilities.Drivers[0].PasswordReset {
 			t.Fatalf("hello caps %+v", h.Capabilities)
 		}
 	case <-time.After(10 * time.Second):
@@ -265,9 +277,30 @@ func TestEnrollConnectReconcileForward(t *testing.T) {
 		t.Fatalf("forwarded banner %q", line)
 	}
 
+	theFake.mu.Lock()
+	if len(theFake.passwords) != 0 {
+		t.Fatalf("password set at provisioning: %v", theFake.passwords)
+	}
+	theFake.mu.Unlock()
+
+	// Password reset: applied to the running device and reported.
+	reset := proto.Clone(spec).(*agentv1.DeviceSpec)
+	reset.Revision, reset.PasswordRevision = 2, 1
+	reset.Services[0].Password = "p2"
+	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: reset}}}
+	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool { return s.PasswordRevision == 1 && s.PasswordError == "" })
+	theFake.mu.Lock()
+	if got := strings.Join(theFake.passwords, ","); got != "u:p2" {
+		t.Fatalf("SetPassword calls %q", got)
+	}
+	theFake.mu.Unlock()
+	if saved, err := a.mgr.store.load(); err != nil || saved["dev-1"].PasswordRevision != 1 {
+		t.Fatalf("persisted password revision %+v %v", saved["dev-1"], err)
+	}
+
 	// Power off: forward goes away.
-	stopped := proto.Clone(spec).(*agentv1.DeviceSpec)
-	stopped.Power, stopped.Revision = agentv1.PowerState_POWER_STATE_STOPPED, 2
+	stopped := proto.Clone(reset).(*agentv1.DeviceSpec)
+	stopped.Power, stopped.Revision = agentv1.PowerState_POWER_STATE_STOPPED, 3
 	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: stopped}}}
 	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool { return s.State == agentv1.DeviceState_DEVICE_STATE_STOPPED })
 	if p := a.fwd.Ports("dev-1"); len(p) != 0 {

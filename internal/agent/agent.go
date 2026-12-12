@@ -121,6 +121,9 @@ func (a *Agent) capabilities(ctx context.Context) *agentv1.Capabilities {
 		if dc == nil {
 			dc = &agentv1.DriverCapabilities{Name: name}
 		}
+		if _, ok := a.drivers[name].(driver.PasswordSetter); ok {
+			dc.PasswordReset = true
+		}
 		c.Drivers = append(c.Drivers, dc)
 	}
 	return c

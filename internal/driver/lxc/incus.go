@@ -304,3 +304,55 @@ func (c *incusClient) delete(ctx context.Context, name string) error {
 	}
 	return c.wait(ctx, r)
 }
+
+// exec runs a command in a running instance (without stdin/stdout) and
+// returns its exit code.
+func (c *incusClient) exec(ctx context.Context, name string, command []string, env map[string]string) (int, error) {
+	r, err := c.do(ctx, http.MethodPost, "/1.0/instances/"+url.PathEscape(name)+"/exec", nil, map[string]any{
+		"command":            command,
+		"environment":        env,
+		"wait-for-websocket": false,
+		"interactive":        false,
+		"record-output":      false,
+	})
+	if err != nil {
+		return -1, err
+	}
+	if r.Type != "async" || r.Operation == "" {
+		return -1, errors.New("incus: exec did not return an operation")
+	}
+	op := r.Operation
+	if i := strings.Index(op, "?"); i >= 0 {
+		op = op[:i]
+	}
+	for {
+		wr, err := c.do(ctx, http.MethodGet, op+"/wait", url.Values{"timeout": {"30"}}, nil)
+		if err != nil {
+			return -1, err
+		}
+		var m struct {
+			Status     string `json:"status"`
+			StatusCode int    `json:"status_code"`
+			Err        string `json:"err"`
+			Metadata   struct {
+				Return int `json:"return"`
+			} `json:"metadata"`
+		}
+		if err := json.Unmarshal(wr.Metadata, &m); err != nil {
+			return -1, err
+		}
+		switch {
+		case m.StatusCode >= 400 || m.Status == "Failure" || m.Err != "":
+			return -1, fmt.Errorf("incus: exec failed: %s", m.Err)
+		case m.Status == "Success" || m.StatusCode == 200:
+			return m.Metadata.Return, nil
+		case m.Status == "Cancelled":
+			return -1, errors.New("incus: exec cancelled")
+		}
+		select {
+		case <-ctx.Done():
+			return -1, ctx.Err()
+		case <-time.After(200 * time.Millisecond):
+		}
+	}
+}

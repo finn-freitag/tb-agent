@@ -45,6 +45,13 @@ type device struct {
 	readyAt   time.Time
 	everReady bool // passed readiness at least once (first-boot messages are stale after that)
 	destroyed bool
+
+	// Password reset (DeviceSpec.password_revision): the revision whose
+	// password is active in the device, the last error and when to retry.
+	pwRev     int64
+	pwErr     string
+	pwRetryAt time.Time
+	pwFails   int
 }
 
 // Manager reconciles desired device specs with the drivers.
@@ -91,7 +98,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	for id, p := range saved {
 		d := m.newDevice(id, p.Driver)
-		d.spec, d.deleting = p.Spec, p.Deleting
+		d.spec, d.deleting, d.pwRev = p.Spec, p.Deleting, p.PasswordRevision
 	}
 	m.mu.Unlock()
 	listed := true
@@ -152,7 +159,7 @@ func (m *Manager) persistLocked() {
 		if d.spec == nil && !d.deleting {
 			continue
 		}
-		out[id] = persisted{Driver: d.driver, Spec: d.spec, Deleting: d.deleting}
+		out[id] = persisted{Driver: d.driver, Spec: d.spec, Deleting: d.deleting, PasswordRevision: d.pwRev}
 	}
 	if err := m.store.save(out); err != nil {
 		m.log.Error("cannot persist state", "err", err)
@@ -176,7 +183,7 @@ func (m *Manager) statusLocked(d *device) *agentv1.DeviceStatus {
 		if d.deleting {
 			st = agentv1.DeviceState_DEVICE_STATE_DESTROYING
 		}
-		return &agentv1.DeviceStatus{DeviceId: d.id, State: st, UpdatedUnix: time.Now().Unix()}
+		return &agentv1.DeviceStatus{DeviceId: d.id, State: st, UpdatedUnix: time.Now().Unix(), PasswordRevision: d.pwRev, PasswordError: d.pwErr}
 	}
 	return proto.Clone(d.status).(*agentv1.DeviceStatus)
 }
@@ -238,6 +245,8 @@ func (m *Manager) Apply(spec *agentv1.DeviceSpec) {
 	}
 	if !ok {
 		d = m.newDevice(spec.DeviceId, spec.Driver)
+		// A new device is provisioned with the spec's password.
+		d.pwRev = spec.GetPasswordRevision()
 		go m.worker(d)
 	}
 	if d.driver == "" {
@@ -280,9 +289,11 @@ func (m *Manager) emitLocked(st *agentv1.DeviceStatus) {
 func (m *Manager) setStatusLocked(d *device, st *agentv1.DeviceStatus) {
 	old := d.status
 	st.UpdatedUnix = time.Now().Unix()
+	st.PasswordRevision, st.PasswordError = d.pwRev, d.pwErr
 	d.status = st
 	if old == nil || old.State != st.State || old.Ready != st.Ready || old.Message != st.Message ||
-		old.InternalIp != st.InternalIp || abs(old.StorageUsedMb-st.StorageUsedMb) >= 256 {
+		old.InternalIp != st.InternalIp || abs(old.StorageUsedMb-st.StorageUsedMb) >= 256 ||
+		old.PasswordRevision != st.PasswordRevision || old.PasswordError != st.PasswordError {
 		m.emitLocked(st)
 		d.usageSent = time.Now()
 		return
@@ -409,8 +420,61 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 		d.ensured, d.appliedRev, d.failures, d.retryAt = true, spec.Revision, 0, time.Time{}
 		m.mu.Unlock()
 	}
+	m.setPassword(ctx, d, drv)
 	m.refresh(ctx, d)
 	return false
+}
+
+// passwordTimeout bounds one attempt to change a device password.
+const passwordTimeout = 2 * time.Minute
+
+// passwordPending reports whether the device should get a new password now.
+func (m *Manager) passwordPendingLocked(d *device) bool {
+	return d.spec != nil && !d.deleting && d.ensured && d.spec.GetPasswordRevision() != d.pwRev &&
+		d.spec.GetPower() != agentv1.PowerState_POWER_STATE_STOPPED &&
+		d.status != nil && d.status.State == agentv1.DeviceState_DEVICE_STATE_RUNNING && d.status.Ready &&
+		!time.Now().Before(d.pwRetryAt)
+}
+
+// setPassword applies a reset password (DeviceSpec.password_revision) to a
+// running, ready device. Failures are reported in DeviceStatus.password_error
+// and retried with backoff; they don't fail the device.
+func (m *Manager) setPassword(ctx context.Context, d *device, drv driver.Driver) {
+	m.mu.Lock()
+	if !m.passwordPendingLocked(d) {
+		m.mu.Unlock()
+		return
+	}
+	spec := proto.Clone(d.spec).(*agentv1.DeviceSpec)
+	ps, ok := drv.(driver.PasswordSetter)
+	if !ok {
+		d.pwErr = fmt.Sprintf("the %s driver cannot change passwords of existing devices", d.driver)
+		d.pwRetryAt = time.Now().Add(10 * time.Minute)
+		m.setStatusLocked(d, m.statusLocked(d))
+		m.mu.Unlock()
+		return
+	}
+	d.busy = true
+	m.mu.Unlock()
+
+	m.log.Info("changing device password", "device", d.id, "password_revision", spec.GetPasswordRevision())
+	actx, cancel := context.WithTimeout(ctx, passwordTimeout)
+	err := ps.SetPassword(actx, spec)
+	cancel()
+
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	d.busy = false
+	if err != nil {
+		m.log.Warn("changing device password failed", "device", d.id, "err", err)
+		d.pwFails++
+		d.pwErr = err.Error()
+		d.pwRetryAt = time.Now().Add(min(time.Duration(1<<min(d.pwFails, 6))*10*time.Second, 10*time.Minute))
+	} else {
+		d.pwRev, d.pwErr, d.pwFails, d.pwRetryAt = spec.GetPasswordRevision(), "", 0, time.Time{}
+		m.persistLocked()
+	}
+	m.setStatusLocked(d, m.statusLocked(d))
 }
 
 func (m *Manager) failLocked(d *device, msg string) {
@@ -542,7 +606,7 @@ func (m *Manager) refresh(ctx context.Context, d *device) {
 	d.readyAt = readyAt
 	d.everReady = everReady
 	m.setStatusLocked(d, st)
-	if spec != nil && d.ensured && powerMismatch(spec, st) {
+	if spec != nil && d.ensured && (powerMismatch(spec, st) || m.passwordPendingLocked(d)) {
 		m.kickLocked(d)
 	}
 }

@@ -51,6 +51,31 @@ type Driver interface {
 	Status(ctx context.Context, deviceID string) (*agentv1.DeviceStatus, error)
 }
 
+// PasswordSetter is implemented by drivers that can change the password of
+// an existing device (reported as DriverCapabilities.password_reset).
+type PasswordSetter interface {
+	// SetPassword makes the password in spec's services the password of the
+	// device's default user and of its remote access services (e.g. VNC).
+	// The agent core calls it only while the device runs and is ready, never
+	// concurrently with Ensure/Destroy of the same device. Must be idempotent.
+	SetPassword(ctx context.Context, spec *agentv1.DeviceSpec) error
+}
+
+// Credentials returns the user and password of the spec's first service
+// that has a password (the template's default user if no service names one).
+func Credentials(spec *agentv1.DeviceSpec) (user, password string) {
+	for _, s := range spec.GetServices() {
+		if s.GetPassword() != "" {
+			user, password = s.GetUsername(), s.GetPassword()
+			break
+		}
+	}
+	if user == "" {
+		user = spec.GetTemplate().GetDefaultUser()
+	}
+	return user, password
+}
+
 // Reporter receives progress updates during Ensure. state is usually
 // PROVISIONING; message is human readable ("Downloading image (42%)").
 type Reporter func(state agentv1.DeviceState, message string)
