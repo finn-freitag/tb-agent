@@ -19,6 +19,9 @@ type storedDevice struct {
 	// PasswordRevision is the DeviceSpec.password_revision whose password is
 	// active in the device.
 	PasswordRevision int64 `json:"password_revision,omitempty"`
+	// RestoreRevision is the last applied DeviceSpec.restore.revision.
+	RestoreRevision int64  `json:"restore_revision,omitempty"`
+	RestoreError    string `json:"restore_error,omitempty"`
 }
 
 // Store persists desired device state to <data_dir>/state.json so devices
@@ -35,6 +38,8 @@ type persisted struct {
 	Spec             *agentv1.DeviceSpec
 	Deleting         bool
 	PasswordRevision int64
+	RestoreRevision  int64
+	RestoreError     string
 }
 
 func (s *Store) load() (map[string]persisted, error) {
@@ -53,7 +58,8 @@ func (s *Store) load() (map[string]persisted, error) {
 		return nil, err
 	}
 	for id, d := range raw {
-		p := persisted{Driver: d.Driver, Deleting: d.Deleting, PasswordRevision: d.PasswordRevision}
+		p := persisted{Driver: d.Driver, Deleting: d.Deleting, PasswordRevision: d.PasswordRevision,
+			RestoreRevision: d.RestoreRevision, RestoreError: d.RestoreError}
 		if len(d.Spec) > 0 {
 			spec := &agentv1.DeviceSpec{}
 			if err := protojson.Unmarshal(d.Spec, spec); err != nil {
@@ -71,7 +77,8 @@ func (s *Store) save(devs map[string]persisted) error {
 	defer s.mu.Unlock()
 	raw := map[string]storedDevice{}
 	for id, d := range devs {
-		sd := storedDevice{Driver: d.Driver, Deleting: d.Deleting, PasswordRevision: d.PasswordRevision}
+		sd := storedDevice{Driver: d.Driver, Deleting: d.Deleting, PasswordRevision: d.PasswordRevision,
+			RestoreRevision: d.RestoreRevision, RestoreError: d.RestoreError}
 		if d.Spec != nil {
 			b, err := protojson.Marshal(d.Spec)
 			if err != nil {

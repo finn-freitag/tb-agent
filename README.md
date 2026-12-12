@@ -128,6 +128,19 @@ Drivers report which guest families can use their GPU, and the agent reports its
 
 The `browser` driver runs web browsers in containers (templates `browser-firefox`, `browser-chromium`, based on jlesage images): VNC on 5900 (password = device password, used by Guacamole) and a web UI on 5800 behind a login page (device user + password). Nothing persists: deleting the device deletes the profile, history and downloads. Containers run with `no-new-privileges`, a PID limit and a memory limit. The container disk isn't limited by `storage_gb`.
 
+## Backups
+
+The dashboard lists the backups each device should have (`DeviceSpec.backups`); the agent creates missing ones one at a time, deletes ones that are no longer listed, and resets a device to a backup when `DeviceSpec.restore` changes. Backups live in `<data_dir>/backups/<device>/<backup>/` and are deleted with the device, so make sure the node has room for them (their size counts towards the node's measured storage use).
+
+| Driver | Backup | While the device runs |
+|---|---|---|
+| libvirt | copy of the VM's overlay disk (only what changed against the base image), downloaded through the libvirt API; UEFI variables and TPM state are not included | VM paused (QEMU flushes its writes first) |
+| docker-qemu | copy of the device directory (disk image, dockur storage) | container paused |
+| android (redroid) | copy of the device's `/data` directory | container paused |
+| lxc | Incus snapshot `tb-backup-<id>` in the instance's storage pool | instance frozen |
+
+Copies keep sparse files sparse and are reflinked on btrfs/xfs. A restore powers the device off, puts the backup in place and starts the device again (if its power is on); if the password was reset after the backup, the current password is applied again. The browser, orchard and usb-phone drivers don't support backups.
+
 ## Development
 
 ```bash

@@ -279,6 +279,27 @@ func (c *Client) StopContainer(ctx context.Context, id string, timeout time.Dura
 	return c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/stop", q, nil, nil)
 }
 
+// PauseContainer freezes all processes of a container (cgroup freezer).
+func (c *Client) PauseContainer(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/pause", nil, nil, nil)
+}
+
+// UnpauseContainer resumes a paused container.
+func (c *Client) UnpauseContainer(ctx context.Context, id string) error {
+	return c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/unpause", nil, nil, nil)
+}
+
+// KillContainer stops a container immediately (SIGKILL). Returns nil if it
+// isn't running.
+func (c *Client) KillContainer(ctx context.Context, id string) error {
+	err := c.doJSON(ctx, http.MethodPost, "/containers/"+url.PathEscape(id)+"/kill", nil, nil, nil)
+	var ae *APIError
+	if errors.As(err, &ae) && ae.Status == http.StatusConflict {
+		return nil // not running
+	}
+	return err
+}
+
 // RemoveContainer force-removes a container and its anonymous volumes.
 // Returns nil if it doesn't exist.
 func (c *Client) RemoveContainer(ctx context.Context, id string) error {

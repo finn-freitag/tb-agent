@@ -15,6 +15,8 @@ import (
 	"log/slog"
 	"math/big"
 	"net"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -38,11 +40,32 @@ import (
 // ---- fake driver ----
 
 type fakeDriver struct {
-	mu      sync.Mutex
+	mu        sync.Mutex
 	devs      map[string]agentv1.DeviceState
 	created   int
-	passwords []string // SetPassword calls: "user:password"
+	passwords []string          // SetPassword calls: "user:password"
+	disk      map[string]string // device "disk" content (for backups)
 }
+
+func (f *fakeDriver) BackupsSupported() bool { return true }
+func (f *fakeDriver) CreateBackup(_ context.Context, s *agentv1.DeviceSpec, b driver.Backup, progress func(string)) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	progress("Copying")
+	return 0, os.WriteFile(filepath.Join(b.Dir, "disk"), []byte(f.disk[s.DeviceId]), 0o600)
+}
+func (f *fakeDriver) RestoreBackup(_ context.Context, s *agentv1.DeviceSpec, b driver.Backup, _ func(string)) error {
+	data, err := os.ReadFile(filepath.Join(b.Dir, "disk"))
+	if err != nil {
+		return err
+	}
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.disk[s.DeviceId] = string(data)
+	f.devs[s.DeviceId] = agentv1.DeviceState_DEVICE_STATE_STOPPED // powered off
+	return nil
+}
+func (f *fakeDriver) DeleteBackup(context.Context, string, driver.Backup) error { return nil }
 
 func (f *fakeDriver) SetPassword(_ context.Context, s *agentv1.DeviceSpec) error {
 	f.mu.Lock()
@@ -94,7 +117,7 @@ func (f *fakeDriver) Status(_ context.Context, id string) (*agentv1.DeviceStatus
 	return s, nil
 }
 
-var theFake = &fakeDriver{devs: map[string]agentv1.DeviceState{}}
+var theFake = &fakeDriver{devs: map[string]agentv1.DeviceState{}, disk: map[string]string{}}
 
 func init() {
 	driver.Register("fake", func(driver.Env, *yaml.Node) (driver.Driver, error) { return theFake, nil })
@@ -255,7 +278,7 @@ func TestEnrollConnectReconcileForward(t *testing.T) {
 
 	select {
 	case h := <-dash.hello:
-		if len(h.Capabilities.GetDrivers()) != 1 || h.Capabilities.Drivers[0].Name != "fake" || !h.Capabilities.Drivers[0].PasswordReset {
+		if len(h.Capabilities.GetDrivers()) != 1 || h.Capabilities.Drivers[0].Name != "fake" || !h.Capabilities.Drivers[0].PasswordReset || !h.Capabilities.Drivers[0].Backups {
 			t.Fatalf("hello caps %+v", h.Capabilities)
 		}
 	case <-time.After(10 * time.Second):
@@ -298,9 +321,65 @@ func TestEnrollConnectReconcileForward(t *testing.T) {
 		t.Fatalf("persisted password revision %+v %v", saved["dev-1"], err)
 	}
 
+	// Backup: created while running, reported ready.
+	theFake.mu.Lock()
+	theFake.disk["dev-1"] = "v1"
+	theFake.mu.Unlock()
+	bk := proto.Clone(reset).(*agentv1.DeviceSpec)
+	bk.Revision, bk.Backups = 3, []*agentv1.BackupSpec{{BackupId: "bk-1"}}
+	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: bk}}}
+	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool {
+		return len(s.Backups) == 1 && s.Backups[0].BackupId == "bk-1" && s.Backups[0].State == agentv1.BackupState_BACKUP_STATE_READY && s.Backups[0].CreatedUnix > 0
+	})
+	backupFile := filepath.Join(cfg.DataDir, "backups", "dev-1", "bk-1", "data", "disk")
+	if b, err := os.ReadFile(backupFile); err != nil || string(b) != "v1" {
+		t.Fatalf("backup data %q %v", b, err)
+	}
+
+	// The device changes, its password is reset again, then it is restored:
+	// old disk, running and ready again, and the current password applied
+	// again (the backup has the password of revision 1).
+	theFake.mu.Lock()
+	theFake.disk["dev-1"] = "v2"
+	theFake.mu.Unlock()
+	pw2 := proto.Clone(bk).(*agentv1.DeviceSpec)
+	pw2.Revision, pw2.PasswordRevision = 4, 2
+	pw2.Services[0].Password = "p3"
+	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: pw2}}}
+	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool { return s.PasswordRevision == 2 })
+	restore := proto.Clone(pw2).(*agentv1.DeviceSpec)
+	restore.Revision, restore.Restore = 5, &agentv1.RestoreSpec{Revision: 1, BackupId: "bk-1"}
+	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: restore}}}
+	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool {
+		return s.RestoreRevision == 1 && s.RestoreError == "" && s.State == agentv1.DeviceState_DEVICE_STATE_RUNNING && s.Ready && s.PasswordRevision == 2
+	})
+	theFake.mu.Lock()
+	if theFake.disk["dev-1"] != "v1" {
+		t.Fatalf("disk after restore %q", theFake.disk["dev-1"])
+	}
+	if got := strings.Join(theFake.passwords, ","); got != "u:p2,u:p3,u:p3" {
+		t.Fatalf("SetPassword calls after restore %q", got)
+	}
+	theFake.mu.Unlock()
+
+	// Restoring a backup that doesn't exist fails without touching the device.
+	bad := proto.Clone(restore).(*agentv1.DeviceSpec)
+	bad.Revision, bad.Restore = 6, &agentv1.RestoreSpec{Revision: 2, BackupId: "nope"}
+	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: bad}}}
+	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool { return s.RestoreRevision == 2 && s.RestoreError != "" })
+
+	// Backup no longer wanted: deleted.
+	del := proto.Clone(bad).(*agentv1.DeviceSpec)
+	del.Revision, del.Backups = 7, nil
+	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: del}}}
+	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool { return len(s.Backups) == 0 })
+	if _, err := os.Stat(filepath.Dir(filepath.Dir(backupFile))); !os.IsNotExist(err) {
+		t.Fatalf("backup dir still there: %v", err)
+	}
+
 	// Power off: forward goes away.
-	stopped := proto.Clone(reset).(*agentv1.DeviceSpec)
-	stopped.Power, stopped.Revision = agentv1.PowerState_POWER_STATE_STOPPED, 3
+	stopped := proto.Clone(del).(*agentv1.DeviceSpec)
+	stopped.Power, stopped.Revision = agentv1.PowerState_POWER_STATE_STOPPED, 8
 	dash.toAgent <- &agentv1.DashboardMessage{Msg: &agentv1.DashboardMessage_ApplyDevice{ApplyDevice: &agentv1.ApplyDevice{Device: stopped}}}
 	waitFor(t, dash.statuses, func(s *agentv1.DeviceStatus) bool { return s.State == agentv1.DeviceState_DEVICE_STATE_STOPPED })
 	if p := a.fwd.Ports("dev-1"); len(p) != 0 {

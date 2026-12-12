@@ -52,6 +52,12 @@ type device struct {
 	pwErr     string
 	pwRetryAt time.Time
 	pwFails   int
+
+	// Backups stored on the node and the last applied restore
+	// (DeviceSpec.restore.revision) with its error.
+	backups    []*backupMeta
+	restoreRev int64
+	restoreErr string
 }
 
 // Manager reconciles desired device specs with the drivers.
@@ -67,6 +73,8 @@ type Manager struct {
 	}
 	// adbKey answers adb AUTH challenges in readiness checks (nil = none).
 	adbKey *adbkey.Key
+	// backupDir holds device backups (default <data_dir>/backups).
+	backupDir string
 
 	mu      sync.Mutex
 	devices map[string]*device
@@ -99,6 +107,7 @@ func (m *Manager) Start(ctx context.Context) error {
 	for id, p := range saved {
 		d := m.newDevice(id, p.Driver)
 		d.spec, d.deleting, d.pwRev = p.Spec, p.Deleting, p.PasswordRevision
+		d.restoreRev, d.restoreErr = p.RestoreRevision, p.RestoreError
 	}
 	m.mu.Unlock()
 	listed := true
@@ -131,6 +140,9 @@ func (m *Manager) Start(ctx context.Context) error {
 		}
 	}
 	m.mu.Lock()
+	for id, d := range m.devices {
+		d.backups = m.loadBackups(id)
+	}
 	for _, d := range m.devices {
 		go m.worker(d)
 		m.kickLocked(d)
@@ -159,7 +171,8 @@ func (m *Manager) persistLocked() {
 		if d.spec == nil && !d.deleting {
 			continue
 		}
-		out[id] = persisted{Driver: d.driver, Spec: d.spec, Deleting: d.deleting, PasswordRevision: d.pwRev}
+		out[id] = persisted{Driver: d.driver, Spec: d.spec, Deleting: d.deleting, PasswordRevision: d.pwRev,
+			RestoreRevision: d.restoreRev, RestoreError: d.restoreErr}
 	}
 	if err := m.store.save(out); err != nil {
 		m.log.Error("cannot persist state", "err", err)
@@ -183,15 +196,22 @@ func (m *Manager) statusLocked(d *device) *agentv1.DeviceStatus {
 		if d.deleting {
 			st = agentv1.DeviceState_DEVICE_STATE_DESTROYING
 		}
-		return &agentv1.DeviceStatus{DeviceId: d.id, State: st, UpdatedUnix: time.Now().Unix(), PasswordRevision: d.pwRev, PasswordError: d.pwErr}
+		return m.withBackupsLocked(d, &agentv1.DeviceStatus{DeviceId: d.id, State: st, UpdatedUnix: time.Now().Unix(), PasswordRevision: d.pwRev, PasswordError: d.pwErr})
 	}
-	return proto.Clone(d.status).(*agentv1.DeviceStatus)
+	return m.withBackupsLocked(d, proto.Clone(d.status).(*agentv1.DeviceStatus))
+}
+
+func (m *Manager) withBackupsLocked(d *device, st *agentv1.DeviceStatus) *agentv1.DeviceStatus {
+	st.Backups = m.backupStatusesLocked(d)
+	st.RestoreRevision, st.RestoreError = d.restoreRev, d.restoreErr
+	return st
 }
 
 // Usage sums resources of running devices.
 func (m *Manager) Usage() (ramMB, storageMB int64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	storageMB += m.backupUsageLocked()
 	for _, d := range m.devices {
 		if d.status != nil {
 			storageMB += d.status.StorageUsedMb
@@ -290,10 +310,12 @@ func (m *Manager) setStatusLocked(d *device, st *agentv1.DeviceStatus) {
 	old := d.status
 	st.UpdatedUnix = time.Now().Unix()
 	st.PasswordRevision, st.PasswordError = d.pwRev, d.pwErr
+	m.withBackupsLocked(d, st)
 	d.status = st
 	if old == nil || old.State != st.State || old.Ready != st.Ready || old.Message != st.Message ||
 		old.InternalIp != st.InternalIp || abs(old.StorageUsedMb-st.StorageUsedMb) >= 256 ||
-		old.PasswordRevision != st.PasswordRevision || old.PasswordError != st.PasswordError {
+		old.PasswordRevision != st.PasswordRevision || old.PasswordError != st.PasswordError ||
+		!backupsEqual(old.Backups, st.Backups) || old.RestoreRevision != st.RestoreRevision || old.RestoreError != st.RestoreError {
 		m.emitLocked(st)
 		d.usageSent = time.Now()
 		return
@@ -391,6 +413,8 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 			return false
 		}
 		m.licenses.Release(d.id)
+		m.removeBackups(d.id)
+		d.backups = nil
 		delete(m.devices, d.id)
 		m.persistLocked()
 		m.setStatusLocked(d, &agentv1.DeviceStatus{DeviceId: d.id, State: agentv1.DeviceState_DEVICE_STATE_DESTROYED})
@@ -419,6 +443,13 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 		}
 		d.ensured, d.appliedRev, d.failures, d.retryAt = true, spec.Revision, 0, time.Time{}
 		m.mu.Unlock()
+	}
+	m.runBackups(ctx, d, drv)
+	m.mu.Lock()
+	reensure := !d.ensured
+	m.mu.Unlock()
+	if reensure {
+		return false // restored: the next step converges the device again
 	}
 	m.setPassword(ctx, d, drv)
 	m.refresh(ctx, d)
@@ -606,7 +637,7 @@ func (m *Manager) refresh(ctx context.Context, d *device) {
 	d.readyAt = readyAt
 	d.everReady = everReady
 	m.setStatusLocked(d, st)
-	if spec != nil && d.ensured && (powerMismatch(spec, st) || m.passwordPendingLocked(d)) {
+	if spec != nil && d.ensured && (powerMismatch(spec, st) || m.passwordPendingLocked(d) || m.backupsPendingLocked(d)) {
 		m.kickLocked(d)
 	}
 }

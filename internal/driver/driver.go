@@ -61,6 +61,36 @@ type PasswordSetter interface {
 	SetPassword(ctx context.Context, spec *agentv1.DeviceSpec) error
 }
 
+// Backup identifies one backup of a device. Dir is an existing directory
+// owned by the agent core (<data_dir>/backups/<device>/<backup>/data) where
+// the driver stores the backup; drivers that keep backups elsewhere (e.g.
+// Incus snapshots) may leave it empty. The core deletes Dir itself.
+type Backup struct {
+	ID  string
+	Dir string
+}
+
+// Backuper is implemented by drivers that can back up devices and restore
+// them (reported as DriverCapabilities.backups). The core never calls these
+// concurrently with each other or with Ensure/Destroy for the same device.
+type Backuper interface {
+	// BackupsSupported reports whether devices of this driver on this node
+	// can be backed up right now (e.g. a backend that supports it is enabled).
+	BackupsSupported() bool
+	// CreateBackup captures the device's disks/state into b. The device may
+	// be running: the driver pauses or freezes it while capturing so the
+	// backup is consistent (like after a power cut) and resumes it after.
+	// It returns the bytes stored outside b.Dir (0 if everything is in it).
+	CreateBackup(ctx context.Context, spec *agentv1.DeviceSpec, b Backup, progress func(msg string)) (int64, error)
+	// RestoreBackup powers the device off (forcefully) and replaces its
+	// disks/state with the backup. The core then runs Ensure again, which
+	// starts the device if its spec says so.
+	RestoreBackup(ctx context.Context, spec *agentv1.DeviceSpec, b Backup, progress func(msg string)) error
+	// DeleteBackup removes what the driver stored outside b.Dir. Must
+	// succeed if the backup or the device no longer exists.
+	DeleteBackup(ctx context.Context, deviceID string, b Backup) error
+}
+
 // Credentials returns the user and password of the spec's first service
 // that has a password (the template's default user if no service names one).
 func Credentials(spec *agentv1.DeviceSpec) (user, password string) {
