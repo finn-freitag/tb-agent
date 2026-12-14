@@ -35,7 +35,9 @@ type Error struct {
 	Msg  string
 }
 
-func (e *Error) Error() string { return fmt.Sprintf("artifact transfer failed (%s): %s", e.Code, e.Msg) }
+func (e *Error) Error() string {
+	return fmt.Sprintf("artifact transfer failed (%s): %s", e.Code, e.Msg)
+}
 
 // Client moves artifacts with retries according to the protocol's status
 // code table. The zero value is not usable; create it with NewClient.

@@ -89,10 +89,12 @@ func (f *artFake) BackupsSupported() bool { return true }
 func (f *artFake) CreateBackup(_ context.Context, s *agentv1.DeviceSpec, b driver.Backup, _ func(string)) (int64, error) {
 	return 0, os.WriteFile(filepath.Join(b.Dir, "disk"), []byte(f.disk(s.DeviceId)), 0o600)
 }
-func (f *artFake) RestoreBackup(context.Context, *agentv1.DeviceSpec, driver.Backup, func(string)) error { return nil }
-func (f *artFake) DeleteBackup(context.Context, string, driver.Backup) error                         { return nil }
-func (f *artFake) BackupArtifactsSupported() bool                                                     { return true }
-func (f *artFake) ArtifactBackend(*agentv1.DeviceSpec) string                                         { return "" }
+func (f *artFake) RestoreBackup(context.Context, *agentv1.DeviceSpec, driver.Backup, func(string)) error {
+	return nil
+}
+func (f *artFake) DeleteBackup(context.Context, string, driver.Backup) error { return nil }
+func (f *artFake) BackupArtifactsSupported() bool                            { return true }
+func (f *artFake) ArtifactBackend(*agentv1.DeviceSpec) string                { return "" }
 func (f *artFake) ExportBackup(_ context.Context, _ *agentv1.DeviceSpec, b driver.Backup, _ string, _ func(string)) (*driver.BackupExport, error) {
 	return &driver.BackupExport{Dir: b.Dir, MinStorageGB: 10, Params: map[string]string{"firmware": "uefi"}}, nil
 }
@@ -147,7 +149,7 @@ func (f *artFake) Resize(_ context.Context, s *agentv1.DeviceSpec, req driver.Re
 type nopLicenses struct{}
 
 func (nopLicenses) Resolve(string, *agentv1.LicenseSpec) (string, error) { return "", nil }
-func (nopLicenses) Release(string)                                     {}
+func (nopLicenses) Release(string)                                       {}
 
 func waitStatus(t *testing.T, m *Manager, id string, what string, ok func(*agentv1.DeviceStatus) bool) *agentv1.DeviceStatus {
 	t.Helper()
