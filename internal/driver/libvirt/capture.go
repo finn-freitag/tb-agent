@@ -2,15 +2,14 @@ package libvirt
 
 import (
 	"context"
-	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 
 	"github.com/finn-freitag/tb-agent/internal/driver"
+	"github.com/finn-freitag/tb-agent/internal/driver/sysprep"
 )
 
 var _ driver.ImageCapturer = (*Driver)(nil)
@@ -63,57 +62,10 @@ func (d *Driver) CaptureImage(ctx context.Context, spec *agentv1.DeviceSpec, c d
 	}
 	if c.Generalize {
 		progress("Generalizing")
-		gen, note := generalize(ctx, img, spec)
+		gen, note := sysprep.Generalize(ctx, img, "qcow2", spec.GetTemplate().GetFamily(), spec.GetTemplate().GetDefaultUser())
 		out.Generalized = gen
 		notes = append(notes, note)
 	}
 	out.Notes = strings.Join(notes, "; ")
 	return out, ctx.Err()
-}
-
-// generalize resets the identity of a disk image offline (best effort).
-func generalize(ctx context.Context, img string, spec *agentv1.DeviceSpec) (bool, string) {
-	if spec.GetTemplate().GetFamily() == "windows" {
-		return false, "Windows can't be generalized offline: run sysprep /generalize /oobe /shutdown in the guest before capturing; the image was not generalized"
-	}
-	bin, err := exec.LookPath("virt-sysprep")
-	if err != nil {
-		return false, "virt-sysprep (libguestfs) is not installed on the node: the image was not generalized"
-	}
-	args := sysprepArgs(img, spec.GetTemplate().GetDefaultUser())
-	cmd := exec.CommandContext(ctx, bin, args...)
-	// The direct backend runs the appliance with plain QEMU (no libvirt
-	// session needed, works for root and in containers with /dev/kvm).
-	cmd.Env = append(os.Environ(), "LIBGUESTFS_BACKEND=direct")
-	if out, err := cmd.CombinedOutput(); err != nil {
-		msg := strings.TrimSpace(string(out))
-		if len(msg) > 300 {
-			msg = msg[len(msg)-300:]
-		}
-		return false, fmt.Sprintf("generalizing with virt-sysprep failed, the image was not generalized: %v: %s", err, msg)
-	}
-	return true, "generalized with virt-sysprep (machine-id, SSH host keys, cloud-init state, DHCP leases, logs, histories, user password)"
-}
-
-// sysprepArgs: virt-sysprep's default operations (machine-id, SSH host
-// keys, logs, shell histories, DHCP leases, ...) plus cloud-init state, so
-// cloud-init runs again on devices created from the image, and a locked
-// password for the provisioning user.
-func sysprepArgs(img, user string) []string {
-	args := []string{"-a", img, "--format", "qcow2", "--operations", "defaults,-lvm-uuids",
-		"--delete", "/var/lib/cloud/instance", "--delete", "/var/lib/cloud/instances/*", "--delete", "/var/lib/cloud/data/*",
-		"--delete", "/var/log/cloud-init*.log"}
-	if user != "" && user != "root" && validUser(user) {
-		args = append(args, "--password", user+":disabled")
-	}
-	return args
-}
-
-func validUser(u string) bool {
-	for _, r := range u {
-		if !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9' || r == '-' || r == '_') {
-			return false
-		}
-	}
-	return u != ""
 }

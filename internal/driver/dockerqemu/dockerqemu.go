@@ -412,6 +412,11 @@ func (d *Driver) plan(spec *agentv1.DeviceSpec, productKey, vf string) (*contain
 			LabelDevice:        spec.DeviceId,
 			LabelDriver:        name,
 			"tossbox.template": tpl.GetId(),
+			// What the container was created with (applied resources).
+			labelVCPUs:   fmt.Sprint(max(1, res.GetVcpus())),
+			labelRAM:     fmt.Sprint(memMB(res.GetRamMb())),
+			labelCPUCap:  fmt.Sprint(res.GetCpuCapPercent()),
+			labelStorage: fmt.Sprint(res.GetStorageGb()),
 		},
 		HostConfig: hc,
 	}
@@ -645,11 +650,17 @@ func mergedParams(a, b map[string]string) map[string]string {
 	return out
 }
 
+// memMB is the RAM a device gets (default 2 GiB).
+func memMB(mb int64) int64 {
+	if mb <= 0 {
+		return 2048
+	}
+	return mb
+}
+
 // memSize formats MiB for RAM_SIZE ("4G" or "1536M").
 func memSize(mb int64) string {
-	if mb <= 0 {
-		mb = 2048
-	}
+	mb = memMB(mb)
 	if mb%1024 == 0 {
 		return fmt.Sprintf("%dG", mb/1024)
 	}

@@ -217,13 +217,3 @@ func TestMetaFromDomain(t *testing.T) {
 		t.Fatal(p, f)
 	}
 }
-
-func TestSysprepArgs(t *testing.T) {
-	a := strings.Join(sysprepArgs("/i.qcow2", "tossbox"), " ")
-	if !strings.Contains(a, "--password tossbox:disabled") || !strings.Contains(a, "/var/lib/cloud/instance") {
-		t.Fatal(a)
-	}
-	if strings.Contains(strings.Join(sysprepArgs("/i", "bad;user"), " "), "--password") {
-		t.Fatal("invalid user name passed to virt-sysprep")
-	}
-}
