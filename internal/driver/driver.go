@@ -91,6 +91,142 @@ type Backuper interface {
 	DeleteBackup(ctx context.Context, deviceID string, b Backup) error
 }
 
+// ArtifactBackuper is implemented by drivers whose backups can leave the
+// node as self-contained artifacts and come back, also into a device that
+// doesn't exist yet (reported as DriverCapabilities.backup_artifacts; see
+// tb-proto docs/PROTOCOL-v0.9.md sections 2-3). The core does the transfer,
+// the tar packing/unpacking (with the protocol's extraction rules) and the
+// compatibility checks; the driver only produces and consumes the data/
+// tree. Calls are serialized with all other work on the same device.
+type ArtifactBackuper interface {
+	Backuper
+	// BackupArtifactsSupported reports whether exports and artifact
+	// restores work on this node right now.
+	BackupArtifactsSupported() bool
+	// ArtifactBackend is the backend a backup of a device with this spec
+	// has (ArtifactInfo.backend, "" if the driver has no backends). Restores
+	// are only accepted from artifacts with the same backend.
+	ArtifactBackend(spec *agentv1.DeviceSpec) string
+	// ExportBackup prepares the data/ tree of the artifact for the READY
+	// backup b. It returns the directory whose content becomes data/:
+	// b.Dir itself if the backup is already self-contained, or a directory
+	// below staging (an empty directory owned by the core, deleted after the
+	// upload) for content the driver keeps elsewhere or has to convert
+	// (e.g. a disk overlay flattened onto its base image, an Incus export).
+	// The tree may only contain regular files and directories and must be
+	// enough to recreate the device on another node with the same driver,
+	// backend and arch, together with the DeviceSpec: disks, UEFI NVRAM, TPM
+	// state and the driver metadata needed to boot it.
+	ExportBackup(ctx context.Context, spec *agentv1.DeviceSpec, b Backup, staging string, progress func(msg string)) (*BackupExport, error)
+	// ImportBackup gives the device the disks/state of an extracted backup
+	// artifact: dir is the artifact's data/ tree (verified and extracted by
+	// the core; deleted by the core afterwards, the driver may move files
+	// out of it), info its ArtifactInfo.
+	//
+	// Existing device: power it off (forcefully) and replace its
+	// disks/state, as RestoreBackup does.
+	//
+	// Device that doesn't exist: create it from dir according to spec
+	// WITHOUT fetching the template image and WITHOUT guest provisioning
+	// (no cloud-init seed, no unattended install): resources (grow the disk
+	// to resources.storage_gb if that is larger), network policy, GPU and
+	// everything else outside the guest disk come from the spec, the device
+	// gets new MAC/IP addresses. Leave it stopped. On error remove whatever
+	// was created.
+	//
+	// Either way the core runs Ensure afterwards, which converges power.
+	ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir string, info *agentv1.ArtifactInfo, progress func(msg string)) error
+}
+
+// BackupExport describes the data/ tree prepared by ExportBackup.
+type BackupExport struct {
+	// Dir becomes data/ in the artifact.
+	Dir string
+	// MinStorageGB is the virtual disk size of the backup in GiB (rounded
+	// up): devices restored from it can't have less storage.
+	MinStorageGB int64
+	// Params are driver metadata needed to boot the content
+	// (ArtifactInfo.params), e.g. libvirt "firmware", "tpm", "machine".
+	Params map[string]string
+}
+
+// ImageCapture is one ImageCaptureSpec handed to ImageCapturer.CaptureImage.
+type ImageCapture struct {
+	ID string
+	// Backup is the READY local backup to capture from; nil = the device's
+	// current disks.
+	Backup *Backup
+	// Generalize: reset the copy's identity offline, best effort
+	// (ImageCaptureSpec.generalize).
+	Generalize bool
+	// Staging is an empty directory owned by the core where the driver
+	// puts the image. The core deletes it after the upload.
+	Staging string
+}
+
+// CapturedImage is the result of ImageCapturer.CaptureImage.
+type CapturedImage struct {
+	// Path is the image below Staging: a file for "qcow2", "raw" and
+	// "vhdx", a directory (packed as the artifact's data/) for "tar".
+	Path   string
+	Format string
+	// MinStorageGB is the image's virtual disk size in GiB (rounded up).
+	MinStorageGB int64
+	// Generalized reports whether generalization was actually done.
+	Generalized bool
+	// Notes says what was done, shown in ImageCaptureStatus.message (e.g.
+	// "generalized with virt-sysprep", "Windows: run sysprep in the guest").
+	Notes string
+	// Backend and Params go into ArtifactInfo (e.g. libvirt "firmware").
+	Backend string
+	Params  map[string]string
+}
+
+// ImageCapturer is implemented by drivers that can save device images as
+// template artifacts (DriverCapabilities.image_capture). Drivers that
+// report the capability must also boot templates whose ImageSpec url is
+// "artifact:<id>": Images.Fetch downloads, verifies, decompresses and
+// caches those (tar images come back as a directory).
+type ImageCapturer interface {
+	ImageCaptureSupported() bool
+	// CaptureImage copies the source (c.Backup, or the device's current
+	// disks: a running device is paused or frozen only while its disks are
+	// copied, as for a backup), generalizes the copy if asked, and converts
+	// it into the driver's image format below c.Staging. The device itself
+	// is never modified.
+	CaptureImage(ctx context.Context, spec *agentv1.DeviceSpec, c ImageCapture, progress func(msg string)) (*CapturedImage, error)
+}
+
+// ResizeRequest says which parts of spec.resources Resizer.Resize applies.
+type ResizeRequest struct {
+	// CPURAM: vcpus, ram_mb and cpu_cap_percent.
+	CPURAM bool
+	// Disk: grow the device disk to storage_gb (never shrink).
+	Disk bool
+	// Live: the device is running; apply without restarting it. The core
+	// asks for live changes only if ResizeCapabilities has the *_live flag.
+	Live bool
+}
+
+// Resizer is implemented by drivers that apply resource changes to
+// existing devices (DriverCapabilities.resize). The core compares
+// spec.resources with AppliedResources, decides what can be applied now
+// (stopped device, or *_live capability), keeps the rest pending until the
+// device is stopped, and reports applied_resources / resources_pending /
+// resize_error. It never restarts a device to resize it.
+type Resizer interface {
+	ResizeCapabilities() *agentv1.ResizeCapabilities
+	// AppliedResources returns what the device is configured with now
+	// (storage_gb = virtual disk size, rounded down), nil if it doesn't
+	// exist. Fields the driver can't tell are taken from the spec by the
+	// core (return them as 0); gpus is not resized and may be 0.
+	AppliedResources(ctx context.Context, deviceID string) (*agentv1.Resources, error)
+	// Resize applies spec.resources as requested. A growing disk is the
+	// virtual disk only: partitions and filesystems are grown by the guest
+	// (cloud-init growpart at boot); drivers may do it best effort.
+	Resize(ctx context.Context, spec *agentv1.DeviceSpec, req ResizeRequest) error
+}
+
 // Credentials returns the user and password of the spec's first service
 // that has a password (the template's default user if no service names one).
 func Credentials(spec *agentv1.DeviceSpec) (user, password string) {
@@ -113,7 +249,11 @@ type Reporter func(state agentv1.DeviceState, message string)
 // Images fetches and caches base images (implemented by internal/images).
 type Images interface {
 	// Fetch makes the image available locally and returns its path.
-	// Supports https:// (download + cache + optional sha256) and local:<file>.
+	// Supports https:// (download + cache + optional sha256), local:<file>
+	// and artifact:<id> (Artifacts.Download with img.download_token,
+	// sha256-verified, decompressed, cached by artifact id; "tar" images
+	// are extracted and the returned path is a directory). A rejected
+	// download token yields an error wrapping artifact.ErrTokenRejected.
 	// docker:// and oci:// are not handled here (drivers pull them themselves).
 	Fetch(ctx context.Context, img *agentv1.ImageSpec, progress func(done, total int64)) (string, error)
 }

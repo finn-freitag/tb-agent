@@ -6,8 +6,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-// Reserve is kept free on the agent's filesystem by transfers.
-const Reserve = 2 << 30
+// Reserve is kept free on the agent's filesystem by transfers (a variable
+// so tests on small temporary filesystems can lower it).
+var Reserve int64 = 2 << 30
 
 // FreeBytes returns the bytes available to the agent below dir (-1 = unknown).
 func FreeBytes(dir string) int64 {

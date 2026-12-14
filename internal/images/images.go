@@ -5,6 +5,9 @@
 //	images/<file>                 local: images (e.g. licensed Windows golden images)
 //	images/cache/<hash>.<ext>     downloaded https:// images
 //	images/cache/<hash>.<ext>.part  in-progress download (resumed with Range requests)
+//	images/cache/artifact-<id>/     artifact:<id> images (payload.part while
+//	                                downloading, then image.<format> or the
+//	                                extracted tar's data/ directory)
 package images
 
 import (
@@ -24,6 +27,8 @@ import (
 	"time"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
+
+	"github.com/finn-freitag/tb-agent/internal/artifact"
 )
 
 // Store implements driver.Images.
@@ -34,7 +39,12 @@ type Store struct {
 
 	mu    sync.Mutex
 	locks map[string]*sync.Mutex
+	// artifacts downloads artifact: images (nil = not available).
+	artifacts *artifact.Client
 }
+
+// SetArtifacts enables artifact:<id> image urls.
+func (s *Store) SetArtifacts(c *artifact.Client) { s.artifacts = c }
 
 // New creates a store rooted at dir (usually <data_dir>/images).
 func New(dir string, log *slog.Logger) (*Store, error) {
@@ -90,6 +100,8 @@ func (s *Store) Fetch(ctx context.Context, img *agentv1.ImageSpec, progress func
 	switch {
 	case strings.HasPrefix(u, "local:"):
 		return s.local(strings.TrimPrefix(u, "local:"), img.Sha256)
+	case strings.HasPrefix(u, "artifact:"):
+		return s.fetchArtifact(ctx, strings.TrimPrefix(u, "artifact:"), img, progress)
 	case strings.HasPrefix(u, "https://"), strings.HasPrefix(u, "http://"):
 		kind := archiveKind(u)
 		if kind == "" {
