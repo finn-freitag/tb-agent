@@ -40,7 +40,7 @@ func Generalize(ctx context.Context, img, format, family, user string) (bool, st
 // cloud-init runs again on devices created from the image, and a locked
 // password for the provisioning user.
 func Args(img, format, user string) []string {
-	args := []string{"-a", img, "--format", format, "--operations", "defaults,-lvm-uuids",
+	args := []string{"--format", format, "-a", img, "--operations", "defaults,-lvm-uuids",
 		"--delete", "/var/lib/cloud/instance", "--delete", "/var/lib/cloud/instances/*", "--delete", "/var/lib/cloud/data/*",
 		"--delete", "/var/log/cloud-init*.log"}
 	if user != "" && user != "root" && validUser(user) {
