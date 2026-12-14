@@ -151,7 +151,7 @@ func TestLibvirtDebian(t *testing.T) {
 	t.Log("destroyed, nothing left behind")
 }
 
-func waitState(t *testing.T, m *Manager, id string, timeout time.Duration, ok func(*agentv1.DeviceStatus) bool) {
+func waitState(t *testing.T, m *Manager, id string, timeout time.Duration, ok func(*agentv1.DeviceStatus) bool) *agentv1.DeviceStatus {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
 	last := ""
@@ -165,7 +165,7 @@ func waitState(t *testing.T, m *Manager, id string, timeout time.Duration, ok fu
 				last = cur
 			}
 			if ok(s) {
-				return
+				return s
 			}
 			if s.State == agentv1.DeviceState_DEVICE_STATE_FAILED {
 				t.Fatalf("device failed: %s", s.Message)
@@ -174,6 +174,7 @@ func waitState(t *testing.T, m *Manager, id string, timeout time.Duration, ok fu
 		time.Sleep(2 * time.Second)
 	}
 	t.Fatalf("timeout; last status %s", last)
+	return nil
 }
 
 func waitGone(t *testing.T, m *Manager, id string, timeout time.Duration) {

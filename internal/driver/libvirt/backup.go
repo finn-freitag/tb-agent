@@ -326,14 +326,21 @@ func (d *Driver) restoreFirmwareState(ld *liveDomain, dir string, meta *vmMeta) 
 	}
 	if meta.TPMState && ld.UUID != "" {
 		dst := d.tpmDir(ld.UUID)
-		owner, _ := os.Stat(filepath.Dir(dst))
+		uid, gid, ok := -1, -1, false
+		if fi, err := os.Stat(dst); err == nil {
+			uid, gid, ok = fileOwner(fi) // keep the owner libvirt gave it
+		}
+		if !ok {
+			uid, gid, ok = lookupUser(d.cfg.SwtpmUser)
+		}
 		_ = os.RemoveAll(dst)
 		if err := copyRegularTree(filepath.Join(dir, backupTPM), dst); err != nil {
 			return fmt.Errorf("libvirt: restore TPM state to %s: %w", dst, err)
 		}
-		// swtpm runs unprivileged: keep the owner libvirt gave the state dir.
-		if owner != nil {
-			chownTree(dst, owner)
+		// swtpm runs unprivileged (libvirt's swtpm_user): it must own the
+		// state, or it can't even take its lock.
+		if ok {
+			chownTree(filepath.Dir(dst), uid, gid)
 		}
 	}
 	return nil
@@ -641,11 +648,7 @@ func copyRegularTree(src, dst string) error {
 	})
 }
 
-func chownTree(dir string, owner fs.FileInfo) {
-	uid, gid, ok := fileOwner(owner)
-	if !ok {
-		return
-	}
+func chownTree(dir string, uid, gid int) {
 	_ = filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
 		if err == nil {
 			_ = os.Lchown(p, uid, gid)

@@ -82,6 +82,9 @@ type Config struct {
 	// copy it, so the agent needs access to it (and to the UEFI variable
 	// stores in /var/lib/libvirt/qemu/nvram) when it runs in a container.
 	SwtpmDir string `yaml:"swtpm_dir"`
+	// SwtpmUser owns restored TPM state (libvirt's qemu.conf swtpm_user,
+	// default "tss").
+	SwtpmUser string `yaml:"swtpm_user"`
 	// LiveResize defines new domains with headroom so vCPUs and RAM can be
 	// raised while they run: up to MaxVCPUs (default: host cores) vCPUs
 	// (hotplug) and up to MaxRAMMB (default: none, RAM changes then apply
@@ -161,6 +164,9 @@ func New(env driver.Env, c Config) (*Driver, error) {
 		if arch == "aarch64" {
 			c.Machine = "virt"
 		}
+	}
+	if c.SwtpmUser == "" {
+		c.SwtpmUser = "tss"
 	}
 	if c.SwtpmDir == "" {
 		c.SwtpmDir = "/var/lib/libvirt/swtpm"
