@@ -298,3 +298,32 @@ func (a *Agent) handle(msg *agentv1.DashboardMessage, send chan<- *agentv1.Agent
 		}
 	}
 }
+
+// artifactsClient returns the Artifacts service client on an mTLS
+// connection with the node certificate (the same identity as the control
+// stream). The connection is kept and reused; grpc reconnects by itself.
+func (a *Agent) artifactsClient(ctx context.Context) (agentv1.ArtifactsClient, error) {
+	id, tlsCfg, err := a.loadIdentity()
+	if err != nil {
+		return nil, err
+	}
+	if id == nil {
+		return nil, status.Error(codes.Unavailable, "agent: not enrolled yet")
+	}
+	a.artMu.Lock()
+	defer a.artMu.Unlock()
+	if a.artConn == nil || a.artNode != id.NodeID {
+		if a.artConn != nil {
+			_ = a.artConn.Close()
+		}
+		conn, err := grpc.NewClient(a.cfg.Dashboard.Endpoint,
+			grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)),
+			grpc.WithKeepaliveParams(keepalive.ClientParameters{Time: 30 * time.Second, Timeout: 20 * time.Second}),
+		)
+		if err != nil {
+			return nil, err
+		}
+		a.artConn, a.artNode = conn, id.NodeID
+	}
+	return agentv1.NewArtifactsClient(a.artConn), nil
+}

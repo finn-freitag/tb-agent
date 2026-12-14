@@ -2,10 +2,12 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
 	"regexp"
+	"slices"
 	"strconv"
 	"sync"
 	"time"
@@ -14,6 +16,7 @@ import (
 	"google.golang.org/protobuf/proto"
 
 	"github.com/finn-freitag/tb-agent/internal/adbkey"
+	"github.com/finn-freitag/tb-agent/internal/artifact"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 )
 
@@ -58,6 +61,23 @@ type device struct {
 	backups    []*backupMeta
 	restoreRev int64
 	restoreErr string
+
+	// Image captures (DeviceSpec.image_captures), persisted.
+	captures []*captureMeta
+	// rejected maps artifact ids whose transfer is on hold to the hash of
+	// the token the dashboard rejected (DeviceStatus.token_rejected_artifacts).
+	rejected map[string]string
+	// work is the running export/capture/artifact restore (cancellable).
+	work *workItem
+
+	// Resize state (DeviceStatus.applied_resources / resources_pending /
+	// resize_error). createdRes: resources at creation, persisted, for
+	// drivers that can't resize.
+	applied       *agentv1.Resources
+	resPending    bool
+	resizeErr     string
+	resizeRetryAt time.Time
+	createdRes    *agentv1.Resources
 }
 
 // Manager reconciles desired device specs with the drivers.
@@ -75,6 +95,11 @@ type Manager struct {
 	adbKey *adbkey.Key
 	// backupDir holds device backups (default <data_dir>/backups).
 	backupDir string
+	// transferDir holds downloads, extracted artifacts and staged exports
+	// and images (default <data_dir>/transfers).
+	transferDir string
+	// artifacts transfers artifacts to/from the dashboard (nil = none).
+	artifacts *artifact.Client
 
 	mu      sync.Mutex
 	devices map[string]*device
@@ -108,6 +133,7 @@ func (m *Manager) Start(ctx context.Context) error {
 		d := m.newDevice(id, p.Driver)
 		d.spec, d.deleting, d.pwRev = p.Spec, p.Deleting, p.PasswordRevision
 		d.restoreRev, d.restoreErr = p.RestoreRevision, p.RestoreError
+		d.createdRes = p.CreatedResources
 	}
 	m.mu.Unlock()
 	listed := true
@@ -142,7 +168,11 @@ func (m *Manager) Start(ctx context.Context) error {
 	m.mu.Lock()
 	for id, d := range m.devices {
 		d.backups = m.loadBackups(id)
+		d.captures = m.loadCaptures(id)
 	}
+	// Leftovers of transfers that were running when the agent stopped
+	// (partial restore downloads are kept for resuming).
+	m.cleanTransfers()
 	for _, d := range m.devices {
 		go m.worker(d)
 		m.kickLocked(d)
@@ -172,7 +202,7 @@ func (m *Manager) persistLocked() {
 			continue
 		}
 		out[id] = persisted{Driver: d.driver, Spec: d.spec, Deleting: d.deleting, PasswordRevision: d.pwRev,
-			RestoreRevision: d.restoreRev, RestoreError: d.restoreErr}
+			RestoreRevision: d.restoreRev, RestoreError: d.restoreErr, CreatedResources: d.createdRes}
 	}
 	if err := m.store.save(out); err != nil {
 		m.log.Error("cannot persist state", "err", err)
@@ -204,6 +234,12 @@ func (m *Manager) statusLocked(d *device) *agentv1.DeviceStatus {
 func (m *Manager) withBackupsLocked(d *device, st *agentv1.DeviceStatus) *agentv1.DeviceStatus {
 	st.Backups = m.backupStatusesLocked(d)
 	st.RestoreRevision, st.RestoreError = d.restoreRev, d.restoreErr
+	st.ImageCaptures = m.captureStatusesLocked(d)
+	st.TokenRejectedArtifacts = rejectedList(d)
+	st.AppliedResources, st.ResourcesPending, st.ResizeError = nil, d.resPending, d.resizeErr
+	if d.applied != nil {
+		st.AppliedResources = proto.Clone(d.applied).(*agentv1.Resources)
+	}
 	return st
 }
 
@@ -237,6 +273,7 @@ func (m *Manager) SetDesired(specs []*agentv1.DeviceSpec) {
 		if !want[id] && !d.deleting {
 			m.log.Info("device not in desired state, destroying", "device", id)
 			d.deleting = true
+			m.cancelUnwantedLocked(d)
 			m.kickLocked(d)
 		}
 	}
@@ -273,7 +310,10 @@ func (m *Manager) Apply(spec *agentv1.DeviceSpec) {
 		d.driver = spec.Driver
 	}
 	d.spec = proto.Clone(spec).(*agentv1.DeviceSpec)
-	d.failures, d.retryAt = 0, time.Time{}
+	d.failures, d.retryAt, d.resizeRetryAt = 0, time.Time{}, time.Time{}
+	// Fresh tokens release transfers on hold; removed work is cancelled.
+	m.pruneRejectedLocked(d)
+	m.cancelUnwantedLocked(d)
 	m.persistLocked()
 	m.kickLocked(d)
 }
@@ -293,6 +333,7 @@ func (m *Manager) Delete(id string) {
 		return
 	}
 	d.deleting = true
+	m.cancelUnwantedLocked(d)
 	m.persistLocked()
 	m.kickLocked(d)
 }
@@ -315,7 +356,9 @@ func (m *Manager) setStatusLocked(d *device, st *agentv1.DeviceStatus) {
 	if old == nil || old.State != st.State || old.Ready != st.Ready || old.Message != st.Message ||
 		old.InternalIp != st.InternalIp || abs(old.StorageUsedMb-st.StorageUsedMb) >= 256 ||
 		old.PasswordRevision != st.PasswordRevision || old.PasswordError != st.PasswordError ||
-		!backupsEqual(old.Backups, st.Backups) || old.RestoreRevision != st.RestoreRevision || old.RestoreError != st.RestoreError {
+		!backupsEqual(old.Backups, st.Backups) || old.RestoreRevision != st.RestoreRevision || old.RestoreError != st.RestoreError ||
+		!capturesEqual(old.ImageCaptures, st.ImageCaptures) || !slices.Equal(old.TokenRejectedArtifacts, st.TokenRejectedArtifacts) ||
+		!proto.Equal(old.AppliedResources, st.AppliedResources) || old.ResourcesPending != st.ResourcesPending || old.ResizeError != st.ResizeError {
 		m.emitLocked(st)
 		d.usageSent = time.Now()
 		return
@@ -392,11 +435,58 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 	if !deleting && spec != nil {
 		needEnsure = !d.ensured || d.appliedRev != spec.Revision || powerMismatch(spec, d.status)
 	}
+	// A device that doesn't exist yet and is to be restored from an
+	// artifact is created from it, never from the template image.
+	checkNew := !deleting && spec != nil && needEnsure && spec.GetRestore().GetArtifact() != nil &&
+		(artifactRestorePending(d) || failedArtifactCreate(d))
+	// An artifact template image whose token was rejected: wait for a new one.
+	imageHeld := false
+	if id, ok := imageArtifact(spec); ok && !deleting && needEnsure {
+		imageHeld = m.heldLocked(d, id)
+	}
 	if deleting || needEnsure {
 		d.busy = true
 	}
 	fresh := d.status == nil
 	m.mu.Unlock()
+
+	if checkNew {
+		if exists, ok := deviceExists(ctx, drv, d.id); !ok {
+			m.mu.Lock()
+			d.busy = false
+			m.mu.Unlock()
+			return false
+		} else if !exists {
+			m.mu.Lock()
+			failed := failedArtifactCreate(d)
+			if failed {
+				st := m.statusLocked(d)
+				st.State, st.Ready, st.Message = agentv1.DeviceState_DEVICE_STATE_FAILED, false, "Restore failed: "+d.restoreErr
+				m.setStatusLocked(d, st)
+			}
+			m.mu.Unlock()
+			if !failed {
+				m.restoreArtifact(ctx, d, drv, spec, false)
+			}
+			m.mu.Lock()
+			d.busy = false
+			m.mu.Unlock()
+			return false
+		}
+	}
+	if imageHeld {
+		m.mu.Lock()
+		d.busy = false
+		st := m.statusLocked(d)
+		st.State, st.Message = agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Waiting for a new download token for the template image"
+		m.setStatusLocked(d, st)
+		m.mu.Unlock()
+		return false
+	}
+	if needEnsure && !deleting && !fresh {
+		// Pending resources are applied while stopped, before a start.
+		m.resize(ctx, d, drv, true)
+	}
 
 	switch {
 	case deleting:
@@ -435,6 +525,17 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 		err := drv.Ensure(ctx, spec, report)
 		m.mu.Lock()
 		d.busy = false
+		if err != nil && errors.Is(err, artifact.ErrTokenRejected) {
+			if id, ok := imageArtifact(spec); ok {
+				m.log.Warn("template image download token rejected; waiting for a new one", "device", d.id, "artifact", id)
+				m.rejectLocked(d, id, spec.GetTemplate().GetImage().GetDownloadToken())
+				st := m.statusLocked(d)
+				st.State, st.Message = agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Waiting for a new download token for the template image"
+				m.setStatusLocked(d, st)
+				m.mu.Unlock()
+				return false
+			}
+		}
 		if err != nil {
 			m.log.Error("ensure failed", "device", d.id, "err", err)
 			m.failLocked(d, err.Error())
@@ -451,6 +552,8 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 	if reensure {
 		return false // restored: the next step converges the device again
 	}
+	m.runCapturesStep(ctx, d, drv)
+	m.resize(ctx, d, drv, false)
 	m.setPassword(ctx, d, drv)
 	m.refresh(ctx, d)
 	return false

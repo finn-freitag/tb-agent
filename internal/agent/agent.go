@@ -9,11 +9,14 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"sync"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
+	"google.golang.org/grpc"
 	"google.golang.org/protobuf/proto"
 
 	"github.com/finn-freitag/tb-agent/internal/adbkey"
+	"github.com/finn-freitag/tb-agent/internal/artifact"
 	"github.com/finn-freitag/tb-agent/internal/config"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/gpu"
@@ -32,6 +35,11 @@ type Agent struct {
 	mgr      *Manager
 	fwd      *Forwarder
 	sources  *SourceFilter
+
+	// artMu guards the connection used for artifact transfers.
+	artMu   sync.Mutex
+	artConn *grpc.ClientConn
+	artNode string
 }
 
 // New builds the agent and instantiates all enabled drivers.
@@ -81,6 +89,9 @@ func New(cfg *config.Config, log *slog.Logger) (*Agent, error) {
 	a.mgr = NewManager(log.With("component", "reconciler"), a.drivers, lic, newStore(cfg.DataDir), a.fwd)
 	a.mgr.gpu = gpus
 	a.mgr.adbKey = adbKey
+	arts := artifact.NewClient(a.artifactsClient, log.With("component", "artifacts"))
+	a.mgr.artifacts = arts
+	img.SetArtifacts(arts)
 	return a, nil
 }
 
@@ -126,6 +137,17 @@ func (a *Agent) capabilities(ctx context.Context) *agentv1.Capabilities {
 		}
 		if b, ok := a.drivers[name].(driver.Backuper); ok && b.BackupsSupported() {
 			dc.Backups = true
+		}
+		if b, ok := a.drivers[name].(driver.ArtifactBackuper); ok && dc.Backups && b.BackupArtifactsSupported() {
+			dc.BackupArtifacts = true
+		}
+		if c, ok := a.drivers[name].(driver.ImageCapturer); ok && c.ImageCaptureSupported() {
+			dc.ImageCapture = true
+		}
+		if r, ok := a.drivers[name].(driver.Resizer); ok {
+			if rc := r.ResizeCapabilities(); rc != nil && (rc.CpuRam || rc.CpuRamLive || rc.Disk || rc.DiskLive) {
+				dc.Resize = rc
+			}
 		}
 		c.Drivers = append(c.Drivers, dc)
 	}

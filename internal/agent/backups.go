@@ -44,6 +44,8 @@ type backupMeta struct {
 	// PasswordRevision whose password was active when the backup was made:
 	// after a restore the device has that password again.
 	PasswordRevision int64 `json:"password_revision"`
+	// Export is the state of BackupSpec.export (protocol v0.9).
+	Export *exportMeta `json:"export,omitempty"`
 
 	message string // progress while creating (not persisted)
 }
@@ -91,6 +93,10 @@ func (m *Manager) loadBackups(id string) []*backupMeta {
 			meta.SizeBytes = 0
 			_ = m.saveBackupMeta(id, &meta)
 		}
+		if e := meta.Export; e != nil && e.State == exportUploading {
+			// An upload interrupted by a restart starts again from 0.
+			e.State = exportPending
+		}
 		out = append(out, &meta)
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].CreatedUnix < out[j].CreatedUnix })
@@ -121,6 +127,7 @@ func (m *Manager) backupStatusesLocked(d *device) []*agentv1.BackupStatus {
 	for _, b := range d.backups {
 		have[b.ID] = true
 		st := &agentv1.BackupStatus{BackupId: b.ID, SizeMb: b.SizeBytes >> 20, CreatedUnix: b.CreatedUnix, Error: b.Error, Message: b.message}
+		st.Export = m.exportStatusLocked(d, b)
 		switch b.State {
 		case backupCreating:
 			st.State = agentv1.BackupState_BACKUP_STATE_CREATING
@@ -135,7 +142,11 @@ func (m *Manager) backupStatusesLocked(d *device) []*agentv1.BackupStatus {
 		for _, bs := range d.spec.GetBackups() {
 			if !have[bs.GetBackupId()] {
 				have[bs.GetBackupId()] = true
-				out = append(out, &agentv1.BackupStatus{BackupId: bs.GetBackupId(), State: agentv1.BackupState_BACKUP_STATE_PENDING})
+				st := &agentv1.BackupStatus{BackupId: bs.GetBackupId(), State: agentv1.BackupState_BACKUP_STATE_PENDING}
+				if t := bs.GetExport(); t.GetArtifactId() != "" {
+					st.Export = &agentv1.ExportStatus{ArtifactId: t.GetArtifactId(), State: agentv1.ExportState_EXPORT_STATE_PENDING, Message: "waiting for the backup"}
+				}
+				out = append(out, st)
 			}
 		}
 	}
@@ -167,7 +178,16 @@ func (m *Manager) backupsPendingLocked(d *device) bool {
 			return true // to create
 		}
 	}
+	if meta, _ := m.nextExportLocked(d); meta != nil {
+		return true
+	}
+	if m.captureWorkLocked(d, false) != nil {
+		return true
+	}
 	r := d.spec.GetRestore()
+	if r.GetArtifact() != nil && m.heldLocked(d, r.GetArtifact().GetArtifactId()) {
+		return false // on hold until the spec carries a new token
+	}
 	return r.GetRevision() != 0 && r.GetRevision() != d.restoreRev
 }
 
@@ -255,14 +275,29 @@ func (m *Manager) runBackups(ctx context.Context, d *device, drv driver.Driver) 
 		m.createBackup(ctx, d, bk, spec, meta)
 	}
 
-	// 3. Restore.
+	// 3. Exports of READY backups.
+	m.runExports(ctx, d, drv)
+
+	// 4. Restore.
 	m.mu.Lock()
+	if d.deleting || d.spec == nil {
+		m.mu.Unlock()
+		return
+	}
 	r := proto.Clone(d.spec.GetRestore()).(*agentv1.RestoreSpec)
 	if d.spec.GetRestore() == nil || r.GetRevision() == 0 || r.GetRevision() == d.restoreRev {
 		m.mu.Unlock()
 		return
 	}
 	spec := proto.Clone(d.spec).(*agentv1.DeviceSpec)
+	if r.GetArtifact() != nil {
+		held := m.heldLocked(d, r.GetArtifact().GetArtifactId())
+		m.mu.Unlock()
+		if !held {
+			m.restoreArtifact(ctx, d, drv, spec, true)
+		}
+		return
+	}
 	var meta *backupMeta
 	for _, b := range d.backups {
 		if b.ID == r.GetBackupId() {

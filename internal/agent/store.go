@@ -22,6 +22,8 @@ type storedDevice struct {
 	// RestoreRevision is the last applied DeviceSpec.restore.revision.
 	RestoreRevision int64  `json:"restore_revision,omitempty"`
 	RestoreError    string `json:"restore_error,omitempty"`
+	// CreatedResources: resources at creation (drivers that can't resize).
+	CreatedResources json.RawMessage `json:"created_resources,omitempty"`
 }
 
 // Store persists desired device state to <data_dir>/state.json so devices
@@ -40,6 +42,7 @@ type persisted struct {
 	PasswordRevision int64
 	RestoreRevision  int64
 	RestoreError     string
+	CreatedResources *agentv1.Resources
 }
 
 func (s *Store) load() (map[string]persisted, error) {
@@ -67,6 +70,12 @@ func (s *Store) load() (map[string]persisted, error) {
 			}
 			p.Spec = spec
 		}
+		if len(d.CreatedResources) > 0 {
+			r := &agentv1.Resources{}
+			if err := protojson.Unmarshal(d.CreatedResources, r); err == nil {
+				p.CreatedResources = r
+			}
+		}
 		out[id] = p
 	}
 	return out, nil
@@ -85,6 +94,13 @@ func (s *Store) save(devs map[string]persisted) error {
 				return err
 			}
 			sd.Spec = b
+		}
+		if d.CreatedResources != nil {
+			b, err := protojson.Marshal(d.CreatedResources)
+			if err != nil {
+				return err
+			}
+			sd.CreatedResources = b
 		}
 		raw[id] = sd
 	}
