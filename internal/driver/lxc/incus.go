@@ -356,3 +356,84 @@ func (c *incusClient) exec(ctx context.Context, name string, command []string, e
 		}
 	}
 }
+
+// upload POSTs a raw body (backup or image tarball) and returns the
+// (async) response.
+func (c *incusClient) upload(ctx context.Context, path string, body io.Reader, headers map[string]string) (*response, error) {
+	u := c.base + path
+	if c.project != "" && c.project != "default" {
+		u += "?" + url.Values{"project": {c.project}}.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/octet-stream")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var r response
+	if err := json.NewDecoder(resp.Body).Decode(&r); err != nil {
+		return nil, fmt.Errorf("incus: POST %s: decode: %w (HTTP %d)", path, err, resp.StatusCode)
+	}
+	if r.Type == "error" || resp.StatusCode >= 400 {
+		return nil, fmt.Errorf("incus: POST %s: %s", path, r.Error)
+	}
+	return &r, nil
+}
+
+// download streams a raw GET response (backup or image export) into w.
+func (c *incusClient) download(ctx context.Context, path string, w io.Writer) error {
+	u := c.base + path
+	if c.project != "" && c.project != "default" {
+		u += "?" + url.Values{"project": {c.project}}.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return err
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		return fmt.Errorf("incus: GET %s: HTTP %d: %s", path, resp.StatusCode, strings.TrimSpace(string(b)))
+	}
+	if ct := resp.Header.Get("Content-Type"); strings.HasPrefix(ct, "multipart/") {
+		return fmt.Errorf("incus: GET %s: split images are not supported", path)
+	}
+	_, err = io.Copy(w, resp.Body)
+	return err
+}
+
+// waitFingerprint waits for an image operation and returns the image
+// fingerprint from its metadata.
+func (c *incusClient) waitFingerprint(ctx context.Context, r *response) (string, error) {
+	if err := c.wait(ctx, r); err != nil {
+		return "", err
+	}
+	op := r.Operation
+	if i := strings.Index(op, "?"); i >= 0 {
+		op = op[:i]
+	}
+	or, err := c.do(ctx, http.MethodGet, op, nil, nil)
+	if err != nil {
+		return "", err
+	}
+	var m struct {
+		Metadata struct {
+			Fingerprint string `json:"fingerprint"`
+		} `json:"metadata"`
+	}
+	if err := json.Unmarshal(or.Metadata, &m); err != nil || m.Metadata.Fingerprint == "" {
+		return "", errors.New("incus: the image operation returned no fingerprint")
+	}
+	return m.Metadata.Fingerprint, nil
+}

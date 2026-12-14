@@ -170,10 +170,25 @@ func parseImage(u string, remotes map[string]string) (server, alias string, err 
 	return server, alias, nil
 }
 
+// imageSource maps a template image url to the Incus instance source:
+// incus:<remote>:<alias> (pulled from a simplestreams remote) or
+// artifact:<id> (an image artifact imported into the local image store
+// under the alias tb-artifact-<id>, see ensureArtifactImage).
+func imageSource(u string, remotes map[string]string) (instanceSource, error) {
+	if id, ok := strings.CutPrefix(u, "artifact:"); ok {
+		return instanceSource{Type: "image", Alias: artifactAlias(id)}, nil
+	}
+	server, alias, err := parseImage(u, remotes)
+	if err != nil {
+		return instanceSource{}, err
+	}
+	return instanceSource{Type: "image", Protocol: "simplestreams", Server: server, Alias: alias, Mode: "pull"}, nil
+}
+
 // buildCreate maps a spec to the Incus create request (pure, unit tested).
 func (d *Driver) buildCreate(spec *agentv1.DeviceSpec) (instancesPost, error) {
 	tpl := spec.GetTemplate()
-	server, alias, err := parseImage(tpl.GetImage().GetUrl(), d.cfg.Remotes)
+	source, err := imageSource(tpl.GetImage().GetUrl(), d.cfg.Remotes)
 	if err != nil {
 		return instancesPost{}, err
 	}
@@ -229,7 +244,7 @@ func (d *Driver) buildCreate(spec *agentv1.DeviceSpec) (instancesPost, error) {
 	return instancesPost{
 		Name:     driver.DomainName(spec.DeviceId),
 		Type:     typ,
-		Source:   instanceSource{Type: "image", Protocol: "simplestreams", Server: server, Alias: alias, Mode: "pull"},
+		Source:   source,
 		Profiles: d.cfg.Profiles,
 		Config:   cfg,
 		Devices:  map[string]map[string]string{"root": root},
@@ -245,6 +260,11 @@ func (d *Driver) Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		body, err := d.buildCreate(spec)
 		if err != nil {
 			return err
+		}
+		if strings.HasPrefix(spec.GetTemplate().GetImage().GetUrl(), "artifact:") {
+			if err := d.ensureArtifactImage(ctx, spec.GetTemplate().GetImage(), report); err != nil {
+				return err
+			}
 		}
 		policy, err := driver.NetworkPolicy(spec)
 		if err != nil {
