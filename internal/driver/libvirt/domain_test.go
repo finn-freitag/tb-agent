@@ -115,3 +115,115 @@ func TestCapabilitiesGPU(t *testing.T) {
 		t.Error("unknown gpu mode accepted")
 	}
 }
+
+func TestRenderDomainArches(t *testing.T) {
+	base := domainParams{Name: "tb-d1", DeviceID: "d1", Family: "linux", MemoryMB: 1024, VCPUs: 2, CPUMode: "host-passthrough",
+		DiskPath: "/x.qcow2", ISOPath: "/seed.iso", DiskBus: "sata", NetModel: "virtio", Video: "vga", Network: "default", VNCListen: "127.0.0.1"}
+
+	x86 := base
+	x86.Machine = "q35"
+	out, err := renderDomain(x86)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"<type arch='x86_64' machine='q35'>hvm</type>", "<apic/>", "bus='sata'", "<model type='vga'/>"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("x86: missing %q", want)
+		}
+	}
+	for _, bad := range []string{"gic", "qemu-xhci", "firmware='efi'"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("x86: unexpected %q", bad)
+		}
+	}
+
+	arm := base
+	arm.Arch, arm.Machine, arm.EFI = "aarch64", "virt", true
+	arm.Loader, arm.NVRAMTemplate = "/usr/share/AAVMF/AAVMF_CODE.fd", "/usr/share/AAVMF/AAVMF_VARS.fd"
+	out, err = renderDomain(arm)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := xml.Unmarshal([]byte(out), new(struct{})); err != nil {
+		t.Fatalf("invalid XML: %v\n%s", err, out)
+	}
+	for _, want := range []string{"<type arch='aarch64' machine='virt'>hvm</type>", "<gic version='host'/>", "type='pflash'>/usr/share/AAVMF/AAVMF_CODE.fd</loader>",
+		"secure='no'", "<nvram template='/usr/share/AAVMF/AAVMF_VARS.fd'/>", "<controller type='scsi' model='virtio-scsi'/>", "<controller type='usb' model='qemu-xhci'/>",
+		"<input type='keyboard' bus='usb'/>", "<model type='virtio'/>", "<target dev='sdz' bus='scsi'/>", "<target dev='sda' bus='scsi'/>",
+		"<target type='serial' port='0'/>", "<cpu mode='host-passthrough'/>"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("arm64: missing %q", want)
+		}
+	}
+	for _, bad := range []string{"<apic/>", "hyperv", "timer", "'vga'", "'qxl'", "bus='sata'", "smm"} {
+		if strings.Contains(out, bad) {
+			t.Errorf("arm64: unexpected %q\n%s", bad, out)
+		}
+	}
+	// Without explicit firmware paths: auto-selection, no secure-boot features.
+	arm.Loader, arm.NVRAMTemplate = "", ""
+	out, _ = renderDomain(arm)
+	if !strings.Contains(out, "<os firmware='efi'>") || strings.Contains(out, "secure-boot") {
+		t.Errorf("arm64 auto firmware:\n%s", out)
+	}
+}
+
+func TestRenderDomainLiveResizeHeadroom(t *testing.T) {
+	p := domainParams{Name: "tb-d1", DeviceID: "d1", MemoryMB: 1024, MaxMemoryMB: 4096, VCPUs: 2, MaxVCPUs: 8, CPUCap: 30, Machine: "q35", CPUMode: "host-passthrough",
+		DiskPath: "/x.qcow2", DiskBus: "virtio", NetModel: "virtio", Video: "virtio", Network: "default", VNCListen: "127.0.0.1"}
+	out, _ := renderDomain(p)
+	for _, want := range []string{"<vcpu placement='static' current='2'>8</vcpu>", "<memory unit='MiB'>4096</memory>", "<currentMemory unit='MiB'>1024</currentMemory>", "cpu_cap='30'"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q", want)
+		}
+	}
+	ld, err := parseDomain(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := appliedFromDomain(ld)
+	if r.Vcpus != 2 || r.RamMb != 1024 || r.CpuCapPercent != 30 {
+		t.Fatalf("applied %v", r)
+	}
+}
+
+func TestMetaFromDomain(t *testing.T) {
+	live := `<domain><uuid>u-1</uuid><os firmware='efi'><type arch='x86_64' machine='pc-q35-10.0'>hvm</type>
+<firmware><feature enabled='yes' name='secure-boot'/></firmware><loader secure='yes'>/usr/share/OVMF/OVMF_CODE_4M.secboot.fd</loader>
+<nvram template='/usr/share/OVMF/OVMF_VARS_4M.ms.fd'>/var/lib/libvirt/qemu/nvram/tb-d1_VARS.fd</nvram></os>
+<devices><disk type='file' device='disk'><target dev='sda' bus='sata'/></disk><interface type='network'><model type='e1000e'/></interface>
+<video><model type='vga'/></video><tpm model='tpm-crb'><backend type='emulator' version='2.0'/></tpm></devices></domain>`
+	ld, err := parseDomain(live)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := metaFromDomain(ld)
+	if m.Firmware != fwSecureBoot || !m.TPM || m.Machine != "q35" || m.DiskBus != "sata" || m.NetModel != "e1000e" || m.Video != "vga" || ld.NVRAMPath() != "/var/lib/libvirt/qemu/nvram/tb-d1_VARS.fd" || ld.UUID != "u-1" {
+		t.Fatalf("meta %+v nvram %q", m, ld.NVRAMPath())
+	}
+	if p := m.params(); p["firmware"] != "uefi-secureboot" || p["tpm"] != "2.0" || p["machine"] != "q35" {
+		t.Fatalf("params %v", p)
+	}
+	var dp domainParams
+	applyMeta(&dp, m)
+	if !dp.EFI || !dp.SecureBoot || !dp.TPM || dp.DiskBus != "sata" || dp.Machine != "q35" {
+		t.Fatalf("applyMeta %+v", dp)
+	}
+	m.VirtualSize = 10<<30 + 1
+	if m.minStorageGB() != 11 {
+		t.Fatal(m.minStorageGB())
+	}
+	if p, f := parseBacking(`<volume><backingStore><path>/pool/tb-base-x.img</path><format type='qcow2'/></backingStore></volume>`); p != "/pool/tb-base-x.img" || f != "qcow2" {
+		t.Fatal(p, f)
+	}
+}
+
+func TestSysprepArgs(t *testing.T) {
+	a := strings.Join(sysprepArgs("/i.qcow2", "tossbox"), " ")
+	if !strings.Contains(a, "--password tossbox:disabled") || !strings.Contains(a, "/var/lib/cloud/instance") {
+		t.Fatal(a)
+	}
+	if strings.Contains(strings.Join(sysprepArgs("/i", "bad;user"), " "), "--password") {
+		t.Fatal("invalid user name passed to virt-sysprep")
+	}
+}

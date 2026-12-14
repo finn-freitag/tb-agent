@@ -70,12 +70,27 @@ type Config struct {
 	StoragePool string `yaml:"storage_pool"`
 	// Families this node offers (default [linux, windows, chromeos]).
 	Families []string `yaml:"families"`
-	Machine  string   `yaml:"machine"`  // default q35
-	CPUMode  string   `yaml:"cpu_mode"` // default host-passthrough
+	// Machine is the QEMU machine type (default q35 on x86_64, virt on arm64).
+	Machine string `yaml:"machine"`
+	CPUMode string `yaml:"cpu_mode"` // default host-passthrough
 	// VNCListen is where the VNC console of each VM listens on the host
 	// (default 127.0.0.1); the agent forwards the vnc service there.
 	VNCListen string        `yaml:"vnc_listen"`
 	Windows   WindowsConfig `yaml:"windows"`
+	// SwtpmDir is where libvirt keeps the TPM state of domains
+	// (<dir>/<domain uuid>/tpm2; default /var/lib/libvirt/swtpm). Backups
+	// copy it, so the agent needs access to it (and to the UEFI variable
+	// stores in /var/lib/libvirt/qemu/nvram) when it runs in a container.
+	SwtpmDir string `yaml:"swtpm_dir"`
+	// LiveResize defines new domains with headroom so vCPUs and RAM can be
+	// raised while they run: up to MaxVCPUs (default: host cores) vCPUs
+	// (hotplug) and up to MaxRAMMB (default: none, RAM changes then apply
+	// at the next stop) RAM via the balloon. The guest sees the maximum
+	// number of possible CPUs and the maximum RAM size (with the balloon
+	// inflated), so this is off by default.
+	LiveResize bool  `yaml:"live_resize"`
+	MaxVCPUs   int   `yaml:"max_vcpus"`
+	MaxRAMMB   int64 `yaml:"max_ram_mb"`
 }
 
 // WindowsConfig tunes Windows guests.
@@ -119,6 +134,8 @@ type Driver struct {
 
 	baseMu sync.Mutex // serializes base image uploads
 	cpu    driver.CPUMeter
+	// arch is the libvirt guest arch ("x86_64" or "aarch64").
+	arch string
 }
 
 // New creates the driver (connects lazily).
@@ -138,8 +155,18 @@ func New(env driver.Env, c Config) (*Driver, error) {
 	if len(c.Families) == 0 {
 		c.Families = []string{"linux", "windows", "chromeos"}
 	}
+	arch := guestArch()
 	if c.Machine == "" {
 		c.Machine = "q35"
+		if arch == "aarch64" {
+			c.Machine = "virt"
+		}
+	}
+	if c.SwtpmDir == "" {
+		c.SwtpmDir = "/var/lib/libvirt/swtpm"
+	}
+	if c.MaxVCPUs <= 0 {
+		c.MaxVCPUs = int(hostinfo.Cores())
 	}
 	if c.CPUMode == "" {
 		c.CPUMode = "host-passthrough"
@@ -171,7 +198,7 @@ func New(env driver.Env, c Config) (*Driver, error) {
 	if log == nil {
 		log = slog.Default()
 	}
-	return &Driver{env: env, cfg: c, log: log.With("driver", "libvirt")}, nil
+	return &Driver{env: env, cfg: c, log: log.With("driver", "libvirt"), arch: arch}, nil
 }
 
 // Name implements driver.Driver.
@@ -378,48 +405,67 @@ func (d *Driver) shutdown(ctx context.Context, lv *golibvirt.Libvirt, dom golibv
 	return nil
 }
 
-func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv1.DeviceSpec, report driver.Reporter) (golibvirt.Domain, error) {
-	tpl := spec.GetTemplate()
-	family := tpl.GetFamily()
+// hostSetup is what a new domain needs from the node: network and GPU.
+type hostSetup struct {
+	network        string
+	virgl          bool
+	renderNode, vf string
+}
+
+// prepareHost checks the family, resolves the network policy (creating the
+// offline network if needed) and leases the GPU.
+func (d *Driver) prepareHost(lv *golibvirt.Libvirt, spec *agentv1.DeviceSpec) (*hostSetup, error) {
+	family := spec.GetTemplate().GetFamily()
 	if !contains(d.cfg.Families, family) {
-		return golibvirt.Domain{}, fmt.Errorf("libvirt: family %q not enabled on this node", family)
+		return nil, fmt.Errorf("libvirt: family %q not enabled on this node", family)
+	}
+	if family == "windows" && d.arch == "aarch64" {
+		return nil, errors.New("libvirt: Windows guests are not supported on arm64 nodes")
 	}
 	policy, err := driver.NetworkPolicy(spec)
 	if err != nil {
-		return golibvirt.Domain{}, err
+		return nil, err
 	}
-	network := d.cfg.Network
+	h := &hostSetup{network: d.cfg.Network}
 	if policy == driver.PolicyOffline {
 		if d.cfg.Bridge != "" {
-			return golibvirt.Domain{}, errors.New("libvirt: the offline network policy needs a libvirt network (not bridge mode)")
+			return nil, errors.New("libvirt: the offline network policy needs a libvirt network (not bridge mode)")
 		}
 		if err := d.ensureOfflineNetwork(lv); err != nil {
-			return golibvirt.Domain{}, err
+			return nil, err
 		}
-		network = d.cfg.OfflineNetwork
+		h.network = d.cfg.OfflineNetwork
 	}
-	var virgl bool
-	var renderNode, vf string
 	if driver.WantsGPU(spec) {
 		switch d.cfg.GPU {
 		case "virgl":
 			if d.env.GPU != nil {
-				renderNode = d.env.GPU.RenderNode()
+				h.renderNode = d.env.GPU.RenderNode()
 			}
-			if renderNode == "" {
-				return golibvirt.Domain{}, errors.New("libvirt: no GPU render node on this node")
+			if h.renderNode == "" {
+				return nil, errors.New("libvirt: no GPU render node on this node")
 			}
-			virgl = true
+			h.virgl = true
 		case "sriov":
 			if d.env.GPU == nil {
-				return golibvirt.Domain{}, errors.New("libvirt: GPU sharing is not configured")
+				return nil, errors.New("libvirt: GPU sharing is not configured")
 			}
-			if vf, err = d.env.GPU.Acquire(spec.DeviceId); err != nil {
-				return golibvirt.Domain{}, err
+			if h.vf, err = d.env.GPU.Acquire(spec.DeviceId); err != nil {
+				return nil, err
 			}
 		default:
-			return golibvirt.Domain{}, errors.New("libvirt: this node offers no GPU for VMs (drivers.libvirt.gpu)")
+			return nil, errors.New("libvirt: this node offers no GPU for VMs (drivers.libvirt.gpu)")
 		}
+	}
+	return h, nil
+}
+
+func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv1.DeviceSpec, report driver.Reporter) (golibvirt.Domain, error) {
+	tpl := spec.GetTemplate()
+	family := tpl.GetFamily()
+	host, err := d.prepareHost(lv, spec)
+	if err != nil {
+		return golibvirt.Domain{}, err
 	}
 	pool, err := lv.StoragePoolLookupByName(d.cfg.StoragePool)
 	if err != nil {
@@ -462,13 +508,7 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	}
 
 	// 3. Seed ISO.
-	password := ""
-	for _, s := range spec.GetServices() {
-		if s.Password != "" {
-			password = s.Password
-			break
-		}
-	}
+	_, password := driver.Credentials(spec)
 	productKey := ""
 	if family == "windows" {
 		if productKey, err = d.env.Licenses.Resolve(spec.DeviceId, spec.GetLicense()); err != nil {
@@ -485,7 +525,7 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 			SSHKeys:    spec.GetSshAuthorizedKeys(),
 			ProductKey: productKey,
 
-			GPUForceProbe: d.forceProbeID(vf),
+			GPUForceProbe: d.forceProbeID(host.vf),
 		}.WithTemplate(tpl.GetParams()))
 		if err != nil {
 			return golibvirt.Domain{}, err
@@ -500,6 +540,41 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	}
 
 	// 4. Domain.
+	p := d.domainParams(spec, host, diskPath, isoPath)
+	domXML, err := renderDomain(p)
+	if err != nil {
+		return golibvirt.Domain{}, err
+	}
+	dom, err := lv.DomainDefineXML(domXML)
+	if err != nil {
+		return golibvirt.Domain{}, fmt.Errorf("libvirt: define domain: %w", err)
+	}
+	d.log.Info("device defined", "device", spec.DeviceId, "hostname", spec.Hostname, "template", tpl.GetId())
+	return dom, nil
+}
+
+// guestArch is the libvirt arch of guests on this node.
+func guestArch() string {
+	if hostinfo.Arch() == "arm64" {
+		return "aarch64"
+	}
+	return "x86_64"
+}
+
+// cpuQuota converts cpu_cap_percent into a global quota (µs per 100 ms).
+func cpuQuota(capPct int32) int64 {
+	if capPct <= 0 || capPct >= 100 {
+		return 0
+	}
+	return max(int64(capPct)*int64(hostinfo.Cores())*1000, 1000)
+}
+
+// domainParams maps a spec to the domain (node defaults, then template
+// params). Firmware settings of restored devices are overridden by the
+// caller from the backup's metadata.
+func (d *Driver) domainParams(spec *agentv1.DeviceSpec, host *hostSetup, diskPath, isoPath string) domainParams {
+	tpl := spec.GetTemplate()
+	family := tpl.GetFamily()
 	res := spec.GetResources()
 	vcpus := res.GetVcpus()
 	if vcpus <= 0 {
@@ -509,13 +584,7 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	if mem <= 0 {
 		mem = 1024
 	}
-	var quota int64
-	if cap := res.GetCpuCapPercent(); cap > 0 && cap < 100 {
-		quota = int64(cap) * int64(hostinfo.Cores()) * 1000 // of a 100ms period
-		if quota < 1000 {
-			quota = 1000
-		}
-	}
+	_, password := driver.Credentials(spec)
 	vncPW := password
 	if len(vncPW) > 8 {
 		vncPW = vncPW[:8] // VNC auth only uses 8 characters
@@ -523,30 +592,39 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	win := family == "windows"
 	p := domainParams{
 		Name: driver.DomainName(spec.DeviceId), Title: spec.Hostname, DeviceID: spec.DeviceId,
-		Hostname: spec.Hostname, TemplateID: tpl.GetId(), Family: family,
-		MemoryMB: mem, VCPUs: vcpus, GlobalQuota: quota,
+		Hostname: spec.Hostname, TemplateID: tpl.GetId(), Family: family, Arch: d.arch,
+		MemoryMB: mem, VCPUs: vcpus, GlobalQuota: cpuQuota(res.GetCpuCapPercent()), CPUCap: res.GetCpuCapPercent(),
 		Machine: d.cfg.Machine, CPUMode: d.cfg.CPUMode,
 		DiskPath: diskPath, ISOPath: isoPath,
 		DiskBus: "virtio", NetModel: "virtio", Video: "virtio",
-		Network: network, Bridge: d.cfg.Bridge, IsolatePorts: boolOr(d.cfg.IsolatePorts, true),
-		VirGL: virgl, RenderNode: renderNode, HostdevPCI: vf,
+		Network: host.network, Bridge: d.cfg.Bridge, IsolatePorts: boolOr(d.cfg.IsolatePorts, true),
+		VirGL: host.virgl, RenderNode: host.renderNode, HostdevPCI: host.vf,
 		EFI:       tpl.GetParams()["firmware"] == "efi",
 		VNCListen: d.cfg.VNCListen, VNCPassword: vncPW,
 		Windows: win,
+	}
+	if d.cfg.LiveResize {
+		p.MaxVCPUs = max(vcpus, min(int32(d.cfg.MaxVCPUs), hostinfo.Cores()))
+		p.MaxMemoryMB = max(mem, d.cfg.MaxRAMMB)
 	}
 	if win {
 		p.DiskBus, p.NetModel, p.Video = d.cfg.Windows.DiskBus, d.cfg.Windows.NetModel, d.cfg.Windows.Video
 		p.SecureBoot = boolOr(d.cfg.Windows.SecureBoot, true)
 		p.TPM = boolOr(d.cfg.Windows.TPM, true)
 		p.Loader, p.NVRAMTemplate = d.cfg.Windows.Loader, d.cfg.Windows.NVRAMTemplate
-	}
-	if win {
 		// Template params override the node defaults.
 		if v := tpl.GetParams()["tpm"]; v != "" {
 			p.TPM = v == "true"
 		}
 		if v := tpl.GetParams()["secure_boot"]; v != "" {
 			p.SecureBoot = v == "true"
+		}
+	}
+	if p.ARM() {
+		// aarch64 guests always boot UEFI (AAVMF), secure boot off.
+		p.EFI, p.SecureBoot = true, false
+		if p.Loader == "" {
+			p.Loader, p.NVRAMTemplate = d.armFirmware()
 		}
 	}
 	if v := tpl.GetParams()["disk_bus"]; v != "" {
@@ -558,16 +636,7 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	if v := tpl.GetParams()["net_model"]; v != "" {
 		p.NetModel = v
 	}
-	domXML, err := renderDomain(p)
-	if err != nil {
-		return golibvirt.Domain{}, err
-	}
-	dom, err := lv.DomainDefineXML(domXML)
-	if err != nil {
-		return golibvirt.Domain{}, fmt.Errorf("libvirt: define domain: %w", err)
-	}
-	d.log.Info("device defined", "device", spec.DeviceId, "hostname", spec.Hostname, "template", tpl.GetId())
-	return dom, nil
+	return p
 }
 
 // ensureBase uploads the base image into the pool once and returns its path,
@@ -876,3 +945,23 @@ func (d *Driver) forceProbeID(vf string) string {
 	}
 	return info.DeviceID(vf)
 }
+
+// AAVMF firmware of Debian/Ubuntu (qemu-efi-aarch64); other distributions
+// use libvirt's firmware auto-selection (edk2 descriptors).
+var armFirmwarePaths = [][2]string{
+	{"/usr/share/AAVMF/AAVMF_CODE.fd", "/usr/share/AAVMF/AAVMF_VARS.fd"},
+	{"/usr/share/edk2/aarch64/QEMU_EFI-pflash.raw", "/usr/share/edk2/aarch64/vars-template-pflash.raw"},
+}
+
+// armFirmware returns explicit AAVMF loader and NVRAM template paths if the
+// agent can see them ("" = auto-selection).
+func (d *Driver) armFirmware() (loader, vars string) {
+	for _, p := range armFirmwarePaths {
+		if fileExists(p[0]) && fileExists(p[1]) {
+			return p[0], p[1]
+		}
+	}
+	return "", ""
+}
+
+func fileExists(p string) bool { _, err := os.Stat(p); return err == nil }
