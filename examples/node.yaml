@@ -54,6 +54,12 @@ drivers:
     #   loader: /usr/share/OVMF/OVMF_CODE_4M.secboot.fd    # default: libvirt auto-selection
     #   nvram_template: /usr/share/OVMF/OVMF_VARS_4M.ms.fd
     #   disk_bus: virtio
+    # machine: q35          # default q35 on x86_64, virt on arm64 hosts
+    # swtpm_dir: /var/lib/libvirt/swtpm   # TPM state (backed up with the device)
+    # swtpm_user: tss                     # owner of restored TPM state (qemu.conf swtpm_user)
+    # live_resize: false    # true: domains get vCPU/RAM headroom for live resizing
+    # max_vcpus: 8          #   vCPU hotplug limit (default: host cores)
+    # max_ram_mb: 16384     #   balloon limit (guests see this much RAM)
 
   # Disposable browsers (Firefox/Chromium in containers, needs the Docker socket).
   # browser: {}

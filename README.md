@@ -88,6 +88,10 @@ Requirements on the host: libvirt with QEMU/KVM, a libvirt network (default `def
 
 **CPU cap:** `cpu_cap_percent` (share of the whole host) becomes a cgroup `global_quota` on the domain.
 
+**Architectures:** the driver follows the host: x86_64 hosts get `q35` machines (BIOS, or UEFI for templates with `firmware: efi` and for Windows); arm64 (aarch64) hosts get the `virt` machine with AAVMF UEFI firmware (`/usr/share/AAVMF/AAVMF_CODE.fd` + `AAVMF_VARS.fd` when present, otherwise libvirt's firmware auto-selection; Secure Boot off), a host GIC, `host-passthrough` CPU, virtio-gpu instead of VGA/QXL, USB tablet and keyboard on qemu-xhci, SCSI instead of SATA (seed CD-ROM on virtio-scsi), a serial console and no x86 features (APIC, Hyper-V, PIT/RTC timers, SMM). Windows is refused on arm64. Capabilities report `arch` as `x86_64` or `arm64`; the dashboard sends the image for that arch, the agent picks nothing arch specific itself.
+
+**Firmware state:** UEFI variable stores (`/var/lib/libvirt/qemu/nvram`) and TPM state (`swtpm_dir`, default `/var/lib/libvirt/swtpm/<uuid>/tpm2`, owned by `swtpm_user`, default `tss`) are not in a storage pool, so backups read and write them directly. When the agent runs in a container, mount both directories (see `docker-compose.yml`).
+
 **VNC:** each VM has a VNC console served by QEMU on the host (`vnc_listen`, default `127.0.0.1`, autoport). Its password is the device password truncated to 8 characters, which is a VNC protocol limitation. The driver implements the optional `ServiceEndpoint` extension, so the agent forwards the `vnc` service to that console rather than to the guest.
 
 **Networking:** the VM's IP comes from the libvirt network's DHCP leases, or the guest agent when using `bridge`. The agent forwards public ports to `<vm ip>:<internal port>`. Each VM's bridge port is isolated (`<port isolated='yes'/>`, `isolate_ports: true` by default), so VMs on the same network can't reach each other.
@@ -134,12 +138,28 @@ The dashboard lists the backups each device should have (`DeviceSpec.backups`); 
 
 | Driver | Backup | While the device runs |
 |---|---|---|
-| libvirt | copy of the VM's overlay disk (only what changed against the base image), downloaded through the libvirt API; UEFI variables and TPM state are not included | VM paused (QEMU flushes its writes first) |
+| libvirt | copy of the VM's overlay disk (only what changed against the base image), downloaded through the libvirt API, plus the UEFI variable store, the TPM state and firmware/machine/device-model metadata (`meta.json`), so Secure Boot and BitLocker guests survive a restore | VM paused (QEMU flushes its writes first) |
 | docker-qemu | copy of the device directory (disk image, dockur storage) | container paused |
 | android (redroid) | copy of the device's `/data` directory | container paused |
 | lxc | Incus snapshot `tb-backup-<id>` in the instance's storage pool | instance frozen |
 
 Copies keep sparse files sparse and are reflinked on btrfs/xfs. A restore powers the device off, puts the backup in place and starts the device again (if its power is on); if the password was reset after the backup, the current password is applied again. The browser, orchard and usb-phone drivers don't support backups.
+
+## Artifacts: export, restore anywhere, images, resize (protocol v0.9)
+
+Artifacts are blobs the dashboard keeps off the node. The agent moves them with the `Artifacts` gRPC service on a second mTLS connection with the node certificate, plus a short-lived token per transfer from the spec (never logged, never reported; the spec is persisted with mode 0600, rejected tokens are remembered as hashes only). Uploads are 1 MiB chunks with a sha256 trailer; downloads resume after interruptions and agent restarts (`<data_dir>/transfers/`), are checked against free space (keeping 2 GiB free) and verified before anything is used. Transient errors are retried with backoff (5 s to 5 min, 8 attempts); a rejected token (UNAUTHENTICATED) puts the transfer on hold and lists the artifact in `token_rejected_artifacts` until the dashboard sends a new token. Payloads are zstd compressed; multi-file payloads are tars of `manifest.json` + `data/` that are extracted under strict rules (only files and directories, clean names, manifest match, limits, `os.Root` confinement, zero blocks become holes).
+
+| | libvirt | docker-qemu | lxc | android, browser, orchard, usb-phone |
+|---|---|---|---|---|
+| `backup_artifacts` (export, restore from artifact, also into new devices) | yes: disk flattened onto its base image inside the storage pool, NVRAM, TPM state, metadata | yes: the device directory | yes: Incus instance backup of the snapshot | no (redroid's `/data` needs uids/symlinks the artifact format can't carry) |
+| `image_capture` | yes: flattened qcow2, generalized with `virt-sysprep` when installed | Linux: boot disk as qcow2 (needs `qemu-img`), `virt-sysprep` when installed; not Windows | yes: Incus image (unified tarball, format `tar`); not generalized | no |
+| `resize` | CPU/RAM offline; live with `live_resize: true`; disk offline and live | CPU/RAM/disk offline (container recreated) | CPU/RAM/disk live | none |
+
+**Restore into a device that doesn't exist yet** (after deletion, or moving devices between nodes): the agent downloads and checks the artifact (kind, driver, backend, arch, `min_storage_gb`, space) before touching anything, then the driver creates the device from it without template image or guest provisioning, applies resources (disk grown to `storage_gb`), network policy, GPU, services and power from the spec. On failure the partial device is removed and the device stays FAILED with `restore_error`; it never falls back to a fresh template install. The backup's password counts only when the artifact comes from the same device id; otherwise the spec password is applied once the device is ready (drivers with password reset).
+
+**Image captures** copy the device (or a local backup) without modifying it, generalize the copy offline if asked (`virt-sysprep`: machine-id, SSH host keys, cloud-init state, DHCP leases, logs, histories, the default user's password; Windows can't be sysprepped offline, the status message says so), convert and upload it. Templates can then use `artifact:<id>` image URLs: the image cache downloads them once (keyed by artifact id), verifies, decompresses and extracts them.
+
+**Resize:** the agent compares the spec's resources with what the device has (`applied_resources`), applies what the driver can apply in the current power state and keeps the rest pending (`resources_pending`) until the device is stopped; it never restarts a device for that. Storage only grows (the guest grows its partition, e.g. cloud-init `growpart` at boot); a smaller value is reported in `resize_error`.
 
 ## Development
 
@@ -148,7 +168,16 @@ nix-shell                     # Go toolchain
 go build ./... && go vet ./... && go test -race ./...
 
 # Real libvirt test: creates and destroys a Debian 13 VM (768 MB) on qemu:///system
-TB_IT_DATA_DIR=/tmp/tb-it go test -tags integration -run TestLibvirt -v -timeout 30m ./internal/agent
+TB_IT_DATA_DIR=/tmp/tb-it go test -tags integration -run TestLibvirtDebian -v -timeout 30m ./internal/agent
+
+# Real artifact round trip (as root: nvram/swtpm dirs): backup -> export to an
+# in-process Artifacts server -> restore into a new device (UEFI + Secure Boot +
+# TPM, CirrOS), resize, capture, boot from the image artifact
+go test -c -tags integration -o /tmp/agent.test ./internal/agent
+sudo TB_IT_DATA_DIR=/var/tmp/tb-it /tmp/agent.test -test.run TestLibvirtArtifacts -test.v -test.timeout 30m
+
+# virt-sysprep generalization of a real image
+TB_IT_SYSPREP_IMAGE=/path/debian-13-genericcloud-amd64.qcow2 go test -tags integration ./internal/driver/sysprep
 ```
 
 Layout:
@@ -158,7 +187,8 @@ cmd/tb-agent          entrypoint: run | check | version
 internal/agent        enrollment, control stream, reconciler, port forwarding, readiness
 internal/config       node.yaml parsing and validation
 internal/driver       driver interface + registry; one package per driver
-internal/images       image download cache
+internal/images       image download cache (https, local:, artifact:)
+internal/artifact     artifact tar format, safe extraction, Artifacts transfer client
 internal/licenses     Windows license key leasing
 internal/cloudinit    NoCloud seed ISOs (cloud-init / cloudbase-init)
 internal/hostinfo     host CPU/RAM/storage
@@ -166,3 +196,5 @@ deploy/               systemd unit, launchd plist
 ```
 
 Each driver registers itself in `init()` (`driver.Register`). Which drivers are active is decided by the `drivers:` section of the node config.
+
+Optional driver interfaces (see `internal/driver/driver.go`), detected by type assertion and reported as capabilities: `PasswordSetter`, `Backuper`, `ArtifactBackuper` (export a backup's `data/` tree, import it into an existing or new device), `ImageCapturer` (copy, generalize, convert into `qcow2`/`raw`/`vhdx`/`tar`), `Resizer` (applied resources, apply CPU/RAM/disk changes offline or live) and `EndpointResolver`. The core does all transfers, packing, checks and state; drivers only produce and consume local files.

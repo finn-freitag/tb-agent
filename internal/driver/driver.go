@@ -32,7 +32,8 @@ type Driver interface {
 	// exist (fetch image, create disk, provision guest), then start or stop it
 	// according to spec.Power. Must be idempotent: calling it again with the
 	// same spec is a cheap no-op. Long running; report progress through report.
-	// Resource changes on existing devices may be ignored (devices are throwaway).
+	// Resource changes on existing devices are not Ensure's job: drivers
+	// implementing Resizer get them through Resize.
 	Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report Reporter) error
 
 	// Destroy stops and deletes the device and all its storage. Must succeed

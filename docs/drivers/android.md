@@ -59,6 +59,8 @@ If neither backend is enabled explicitly, redroid is enabled. Only healthy backe
 - **Access:** adb on `<container IP>:5555`. redroid has no VNC; use scrcpy over adb.
 - **Warning:** `adb root` works on redroid images, and the container is privileged, so whoever has adb access effectively has root on the node. Keep `adb_auth` on. The dashboard also refuses public ADB exposure unless an admin enables **Allow public ADB**. Prefer the `tailscale` or `none` exposure, keep `allowed_sources` tight, and use dedicated nodes for Android if other users get devices.
 
+Backups of redroid devices (`/data` copies) stay on the node: `/data` needs app uids, special files and symlinks that the artifact tar format can't carry, so the android driver doesn't report `backup_artifacts`, `image_capture` or `resize`.
+
 ## Cuttlefish
 
 - One instance per device, each with its own `HOME` (`<runtime_dir>/<id>`) that symlinks the host package's entries. Instance numbers 1..`max_instances` are allocated and persisted in `<home>/instance`.

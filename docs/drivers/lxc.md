@@ -48,6 +48,13 @@ The agent needs access to the Incus socket (member of the `incus-admin` group, o
 - **Async operations** are awaited via `GET /1.0/operations/<id>/wait`.
 - **Services:** ssh, http, https. vnc is offered only when `allow_vms` is set.
 
+## Backups, artifacts, images, resize
+
+- **Backups** are Incus snapshots `tb-backup-<id>` (instance frozen while taken).
+- **Backup artifacts:** the snapshot is copied into a temporary instance `tb-<device>-xfer`, which is exported as an Incus backup (`instance_only`, uncompressed; the artifact is zstd compressed) into `data/instance.tar` (+ `data/meta.json` with the instance type, which is also the artifact backend: `container` or `virtual-machine`). Imports create the instance from the tarball, then set the spec's Tossbox keys, profiles, limits, root size, NICs (isolated or directly on the offline network, new MAC addresses) and GPU. cloud-init's instance id comes with the backup, so the guest is not provisioned again. Incus can't move snapshots between instances: restoring an existing device from an artifact drops its local backups.
+- **Image capture:** the instance (or a backup snapshot; a running instance is snapshotted first) is published as an Incus image and exported as a unified tarball (`data/image.tar`, artifact format `tar`). It is not generalized offline. `artifact:<id>` template images are imported into the Incus image store once (alias `tb-artifact-<id>`). Split images (separate rootfs) are not supported.
+- **Resize:** `limits.cpu`, `limits.memory`, `limits.cpu.allowance` and the root disk size are patched; Incus applies them to running instances. Shrinking or growing beyond what the storage pool supports fails with `resize_error`.
+
 ## Sources (verified 2026-11-22)
 
 - lxc/incus `doc/rest-api.yaml`: `/1.0/instances`, `/1.0/instances/{name}/state`, `/1.0/operations/{id}/wait`, `InstanceSource`

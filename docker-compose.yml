@@ -17,6 +17,9 @@ services:
       - tb-agent-data:/var/lib/tb-agent
       # libvirt driver: the host's libvirt daemon socket.
       - /var/run/libvirt:/var/run/libvirt
+      # libvirt backups: UEFI variable stores and TPM state of the VMs.
+      - /var/lib/libvirt/qemu/nvram:/var/lib/libvirt/qemu/nvram
+      - /var/lib/libvirt/swtpm:/var/lib/libvirt/swtpm
       # docker-qemu / android (redroid) drivers: the host's Docker daemon.
       # - /var/run/docker.sock:/var/run/docker.sock
       # lxc driver: the host's Incus daemon.

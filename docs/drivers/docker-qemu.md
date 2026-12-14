@@ -60,6 +60,13 @@ Both images NAT the guest behind the container IP and forward every port except 
 
 Linux provisioning uses the shared `internal/cloudinit` NoCloud seed. It is written to `<dir>/seed.iso` and attached via `ARGUMENTS=-drive file=/seed.iso,format=raw,if=virtio,readonly=on`. The boot disk is grown with `qemu-img resize` when `qemu-img` is installed in the agent's environment; otherwise it keeps the cloud image's size.
 
+## Backups, artifacts, images, resize
+
+- **Backups** copy the device directory (container paused). It is self-contained: Linux boot disk + seed, or dockur's `/storage` with the disk image and the UEFI variables (`windows.vars`). dockur keeps its vTPM state in the container's tmpfs, so it is not persistent anyway and not part of backups.
+- **Backup artifacts:** the directory is exported as is. A restore into a new device moves the directory into place and creates the container from the spec (no image download, no seed, no Windows installation); Linux boot disks are grown to `storage_gb` with `qemu-img`.
+- **Image capture** (Linux only, needs `qemu-img`): the boot disk is copied (container paused), converted into a compact qcow2 and generalized with `virt-sysprep` when installed. Windows devices can't be captured (dockur installs Windows itself; use a prepared storage).
+- **Resize** (stopped devices only, applied at the next stop when running): the container is recreated with the new `CPU_CORES`/`RAM_SIZE`/`DISK_SIZE` (dockur grows its data disk at the next start), Linux boot disks grow with `qemu-img resize`. Containers carry `tossbox.vcpus`, `tossbox.ram_mb`, `tossbox.cpu_cap`, `tossbox.storage_gb` labels with what they were created with.
+
 ## Sources (verified 2026-11-22)
 
 - dockur/windows `readme.md` and `docs/environment.md`: `VERSION`, `EDITION`, `LANGUAGE`, `KEY`, `USERNAME`, `PASSWORD`, `HOST`, `RAM_SIZE`, `CPU_CORES`, `DISK_SIZE`, `COMMAND`, `HOST_PORTS`, `/dev/kvm`, `/dev/net/tun`, `NET_ADMIN`, `stop_grace_period: 2m`

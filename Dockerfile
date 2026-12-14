@@ -13,7 +13,9 @@ RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH \
     -o /out/tb-agent ./cmd/tb-agent
 
 FROM debian:trixie-slim
-# adb/fastboot/usbutils: android + usb-phone drivers; qemu-utils: image inspection.
+# adb/fastboot/usbutils: android + usb-phone drivers; qemu-utils: image
+# inspection, conversion and resizing. For generalized image captures add
+# libguestfs-tools (virt-sysprep, large; needs /dev/kvm in the container).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates qemu-utils adb fastboot usbutils tar xz-utils \
  && rm -rf /var/lib/apt/lists/*
