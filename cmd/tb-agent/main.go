@@ -3,12 +3,18 @@
 //	tb-agent [-config /etc/tb-agent/node.yaml]          run the agent
 //	tb-agent check [-config /etc/tb-agent/node.yaml]    validate config, print capabilities
 //	tb-agent version
+//
+// On Windows, tb-agent also runs as a Windows service (see service_windows.go):
+//
+//	tb-agent service install [-config C:\ProgramData\tb-agent\node.yaml]
+//	tb-agent service uninstall
 package main
 
 import (
 	"context"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"os"
@@ -30,8 +36,11 @@ func main() {
 	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
 		cmd, args = args[0], args[1:]
 	}
+	if cmd == "service" {
+		os.Exit(serviceCommand(args))
+	}
 	fs := flag.NewFlagSet("tb-agent", flag.ExitOnError)
-	cfgPath := fs.String("config", envOr("TB_AGENT_CONFIG", "/etc/tb-agent/node.yaml"), "path to node config")
+	cfgPath := fs.String("config", envOr("TB_AGENT_CONFIG", config.DefaultPath()), "path to node config")
 	_ = fs.Parse(args)
 
 	switch cmd {
@@ -40,8 +49,11 @@ func main() {
 		return
 	case "run", "check":
 	default:
-		fmt.Fprintf(os.Stderr, "unknown command %q (use run, check or version)\n", cmd)
+		fmt.Fprintf(os.Stderr, "unknown command %q (use run, check, version or service)\n", cmd)
 		os.Exit(2)
+	}
+	if cmd == "run" && runningAsService() {
+		os.Exit(runService(*cfgPath))
 	}
 
 	cfg, err := config.Load(*cfgPath)
@@ -49,11 +61,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	level := slog.LevelInfo
-	if cfg.LogLevel == "debug" {
-		level = slog.LevelDebug
-	}
-	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	log := newLogger(cfg, os.Stderr)
 
 	a, err := agent.New(cfg, log)
 	if err != nil {
@@ -68,11 +76,26 @@ func main() {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if err := run(ctx, cfg, a, log); err != nil {
+		os.Exit(1)
+	}
+}
+
+func run(ctx context.Context, cfg *config.Config, a *agent.Agent, log *slog.Logger) error {
 	log.Info("tb-agent starting", "version", version.Version, "node", cfg.Name, "dashboard", cfg.Dashboard.Endpoint, "drivers", cfg.DriverNames())
 	if err := a.Run(ctx); err != nil {
 		log.Error("agent stopped", "err", err)
-		os.Exit(1)
+		return err
 	}
+	return nil
+}
+
+func newLogger(cfg *config.Config, w io.Writer) *slog.Logger {
+	level := slog.LevelInfo
+	if cfg.LogLevel == "debug" {
+		level = slog.LevelDebug
+	}
+	return slog.New(slog.NewTextHandler(w, &slog.HandlerOptions{Level: level}))
 }
 
 func check(cfg *config.Config, a *agent.Agent) {

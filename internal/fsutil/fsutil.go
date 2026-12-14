@@ -11,7 +11,6 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"syscall"
 )
 
 // Usage returns the allocated bytes of all files below dir (sparse aware).
@@ -25,11 +24,7 @@ func Usage(dir string) int64 {
 		if err != nil {
 			return nil
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			total += int64(st.Blocks) * 512
-		} else {
-			total += info.Size()
-		}
+		total += Allocated(info)
 		return nil
 	})
 	return total
@@ -107,18 +102,6 @@ func CopyTree(src, dst string, progress func(done int64)) error {
 		}
 	}
 	return nil
-}
-
-func chown(p string, info fs.FileInfo, link bool) {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	if !ok {
-		return
-	}
-	if link {
-		_ = os.Lchown(p, int(st.Uid), int(st.Gid))
-	} else {
-		_ = os.Chown(p, int(st.Uid), int(st.Gid))
-	}
 }
 
 func applyMeta(p string, info fs.FileInfo) error {
