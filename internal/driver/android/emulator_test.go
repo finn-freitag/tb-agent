@@ -2,6 +2,7 @@ package android
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -319,5 +320,53 @@ func TestOfflineCommand(t *testing.T) {
 	got := strings.Join(args[len(args)-3:], " ")
 	if got != "/sdk/emulator/emulator -avd x" || !strings.Contains(strings.Join(args, " "), "link set lo up") {
 		t.Fatalf("%v", args)
+	}
+}
+
+func procState(t *testing.T, pid int) string {
+	t.Helper()
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/stat", pid))
+	if err != nil {
+		t.Skip("needs /proc")
+	}
+	s := string(b)
+	return s[strings.LastIndex(s, ")")+2:][:1]
+}
+
+// An agent that died between SIGSTOP and SIGCONT of a backup must not leave
+// the emulator frozen: the next agent resumes it.
+func TestEmulatorResumesPausedAfterAgentRestart(t *testing.T) {
+	d, e := newTestEmulator(t, EmulatorConfig{})
+	if err := d.Ensure(context.Background(), emuSpec("a1"), func(agentv1.DeviceState, string) {}); err != nil {
+		t.Fatal(err)
+	}
+	p := e.pid("a1")
+	if err := os.WriteFile(e.pausedMarker("a1"), []byte(fmt.Sprint(p)), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := groupStop(p); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, func() bool { return procState(t, p) == "T" })
+	e2 := newEmulator(e.env, e.cfg) // "agent restart"
+	waitFor(t, func() bool { return procState(t, p) != "T" })
+	if _, err := os.Stat(e.pausedMarker("a1")); err == nil {
+		t.Error("marker left behind")
+	}
+	if !e2.running("a1") {
+		t.Error("emulator not running")
+	}
+}
+
+// A device id is validated before it is used in any path, also for stopped
+// devices.
+func TestEmulatorEnsureValidatesIDFirst(t *testing.T) {
+	d, _ := newTestEmulator(t, EmulatorConfig{})
+	for _, id := range []string{"../x", "a/b", ".hidden", ""} {
+		s := emuSpec(id)
+		s.Power = agentv1.PowerState_POWER_STATE_STOPPED
+		if err := d.Ensure(context.Background(), s, func(agentv1.DeviceState, string) {}); err == nil {
+			t.Errorf("id %q accepted", id)
+		}
 	}
 }

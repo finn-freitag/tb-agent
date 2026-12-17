@@ -185,6 +185,8 @@ type sdk struct {
 	mu          sync.Mutex
 	installing  map[string]*sync.Mutex
 	logLicenses func(pkg, license string)
+	// allowHTTP permits a plain http repository (tests only).
+	allowHTTP bool
 }
 
 func newSDK(root, repo string, accept bool) *sdk {
@@ -238,6 +240,9 @@ func (s *sdk) ensure(ctx context.Context, pkgPath, manifest, dir, marker string,
 	if !s.accept {
 		return fmt.Errorf("Android SDK package %q is not installed in %s: install it with sdkmanager, or set accept_android_sdk_license: true in the node config "+
 			"(you accept the Android SDK license terms, https://developer.android.com/studio/terms) to let the agent download it", pkgPath, s.root)
+	}
+	if !s.allowHTTP && !strings.HasPrefix(s.repo, "https://") {
+		return fmt.Errorf("Android SDK package %q is not installed and the repository %q is not https: the download would be unauthenticated (its checksums come from the same server)", pkgPath, s.repo)
 	}
 	m, err := s.fetchManifest(ctx, manifest)
 	if err != nil {
@@ -381,33 +386,36 @@ func (s *sdk) download(ctx context.Context, url, dst string, arc *sdkArchive, pr
 }
 
 // unzip extracts archive into dst, keeping file modes and symlinks that stay
-// inside dst (the emulator package needs both).
+// inside dst (the emulator package needs both). All file system access goes
+// through an os.Root, which refuses to leave dst even through chains of
+// symlinks created earlier by the same archive (a lexical check of each
+// link target is not enough: l1 -> .. followed by l2 -> d/l1/../.. passes
+// it). Symlink targets are additionally checked lexically, so the
+// extracted tree never contains a link that points outside.
 func unzip(archive, dst string) error {
 	r, err := zip.OpenReader(archive)
 	if err != nil {
 		return err
 	}
 	defer r.Close()
-	root, err := filepath.Abs(dst)
+	if err := os.MkdirAll(dst, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(dst)
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(root, 0o755); err != nil {
-		return err
-	}
-	inside := func(p string) bool {
-		return p == root || strings.HasPrefix(p, root+string(filepath.Separator))
-	}
+	defer root.Close()
 	for _, f := range r.File {
-		p := filepath.Join(root, filepath.FromSlash(f.Name))
-		if !inside(p) || filepath.IsAbs(f.Name) {
+		name := filepath.FromSlash(f.Name)
+		if filepath.IsAbs(name) || !filepath.IsLocal(name) {
 			return fmt.Errorf("illegal path %q", f.Name)
 		}
 		mode := f.Mode()
 		switch {
 		case mode.IsDir():
-			if err := os.MkdirAll(p, 0o755); err != nil {
-				return err
+			if err := root.MkdirAll(name, 0o755); err != nil {
+				return fmt.Errorf("extract %q: %w", f.Name, err)
 			}
 			continue
 		case mode&os.ModeSymlink != 0:
@@ -421,36 +429,36 @@ func unzip(archive, dst string) error {
 				return err
 			}
 			t := string(target)
-			if filepath.IsAbs(t) || !inside(filepath.Join(filepath.Dir(p), t)) {
+			if filepath.IsAbs(t) || !filepath.IsLocal(filepath.Join(filepath.Dir(name), t)) {
 				return fmt.Errorf("illegal symlink %q -> %q", f.Name, t)
 			}
-			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-				return err
+			if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+				return fmt.Errorf("extract %q: %w", f.Name, err)
 			}
-			if err := os.Symlink(t, p); err != nil {
-				return err
+			if err := root.Symlink(t, name); err != nil {
+				return fmt.Errorf("extract %q: %w", f.Name, err)
 			}
 			continue
 		case !mode.IsRegular():
 			continue
 		}
-		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
-			return err
+		if err := root.MkdirAll(filepath.Dir(name), 0o755); err != nil {
+			return fmt.Errorf("extract %q: %w", f.Name, err)
 		}
-		if err := extractFile(f, p, mode.Perm()|0o600); err != nil {
-			return err
+		if err := extractFile(root, f, name, mode.Perm()|0o600); err != nil {
+			return fmt.Errorf("extract %q: %w", f.Name, err)
 		}
 	}
 	return nil
 }
 
-func extractFile(f *zip.File, p string, perm os.FileMode) error {
+func extractFile(root *os.Root, f *zip.File, p string, perm os.FileMode) error {
 	rc, err := f.Open()
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	out, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm&0o755|0o600)
+	out, err := root.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, perm&0o755|0o600)
 	if err != nil {
 		return err
 	}

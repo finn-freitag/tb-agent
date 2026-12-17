@@ -99,6 +99,7 @@ func newEmulator(env driver.Env, cfg EmulatorConfig) *emulator {
 	if runtime.GOOS == "linux" && os.Geteuid() == 0 {
 		e.unshare, _ = exec.LookPath("unshare")
 	}
+	e.resumeAllPaused()
 	return e
 }
 
@@ -394,6 +395,33 @@ func cleanEnv() []string {
 	return out
 }
 
+// pausedMarker exists while a backup has the emulator's process group
+// stopped (SIGSTOP).
+func (e *emulator) pausedMarker(id string) string { return filepath.Join(e.dir(id), "paused") }
+
+// resumePaused continues an emulator that a previous agent process left
+// frozen by an interrupted backup.
+func (e *emulator) resumePaused(id string) {
+	marker := e.pausedMarker(id)
+	if _, err := os.Stat(marker); err != nil {
+		return
+	}
+	if e.running(id) {
+		groupCont(e.pid(id))
+		if e.env.Log != nil {
+			e.env.Log.Warn("resumed an emulator left paused by an interrupted backup", "device", id)
+		}
+	}
+	os.Remove(marker)
+}
+
+func (e *emulator) resumeAllPaused() {
+	ids, _ := e.list(context.Background())
+	for _, id := range ids {
+		e.resumePaused(id)
+	}
+}
+
 func (e *emulator) pid(id string) int {
 	b, err := os.ReadFile(filepath.Join(e.dir(id), "emulator.pid"))
 	if err != nil {
@@ -418,6 +446,11 @@ func (e *emulator) running(id string) bool {
 
 func (e *emulator) ensure(ctx context.Context, spec *agentv1.DeviceSpec, report driver.Reporter) error {
 	id := spec.DeviceId
+	// Validate before the id is used in any path.
+	if !deviceIDRE.MatchString(id) {
+		return fmt.Errorf("android: invalid device id %q", id)
+	}
+	e.resumePaused(id)
 	if spec.Power == agentv1.PowerState_POWER_STATE_STOPPED {
 		if _, err := e.instanceNum(id); err != nil {
 			// Not created yet: create it stopped below.
