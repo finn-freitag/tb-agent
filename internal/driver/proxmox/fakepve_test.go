@@ -195,6 +195,11 @@ func (f *fakePVE) handler() http.Handler {
 	})
 	mux.HandleFunc("POST "+p+"/nodes/{node}/storage/{storage}/upload", func(w http.ResponseWriter, r *http.Request) {
 		st := r.PathValue("storage")
+		// like pveproxy: no chunked request bodies
+		if r.ContentLength < 0 || len(r.TransferEncoding) > 0 {
+			http.Error(w, "chunked transfer encoding not implemented", 501)
+			return
+		}
 		file, hdr, err := r.FormFile("filename")
 		if err != nil {
 			fail(w, 400, err.Error())

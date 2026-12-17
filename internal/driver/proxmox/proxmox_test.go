@@ -132,10 +132,11 @@ func TestEnsureCreatesLinuxVM(t *testing.T) {
 	if !strings.Contains(seed, "pw-123456") || !strings.Contains(seed, "ssh-ed25519 AAAA test@x") {
 		t.Error("seed ISO lacks password or SSH key")
 	}
-	if v.fwOpts.Get("enable") != "1" || v.fwOpts.Get("policy_out") != "ACCEPT" || v.fwOpts.Get("dhcp") != "1" {
+	if v.fwOpts.Get("enable") != "1" || v.fwOpts.Get("policy_out") != "ACCEPT" || v.fwOpts.Get("dhcp") != "0" {
 		t.Errorf("firewall options %v", v.fwOpts)
 	}
-	if len(v.fwRules) != 1+len(privateNets) || v.fwRules[0].Get("macro") != "DNS" || v.fwRules[1].Get("action") != "DROP" || v.fwRules[1].Get("dest") != "10.0.0.0/8" || v.fwRules[1].Get("pos") != "1" {
+	// DHCP (broadcast only), DNS, private ranges (incl. fe80::/10), all IPv6.
+	if len(v.fwRules) != 2+len(privateNets)+1 || v.fwRules[1].Get("macro") != "DNS" || v.fwRules[2].Get("action") != "DROP" || v.fwRules[2].Get("dest") != "10.0.0.0/8" || v.fwRules[2].Get("pos") != "2" {
 		t.Errorf("firewall rules %v", v.fwRules)
 	}
 	if v.status != "running" {
@@ -228,8 +229,15 @@ func TestOfflinePolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	v := h.vm(t)
-	if v.fwOpts.Get("policy_out") != "DROP" || len(v.fwRules) != 0 {
+	// Offline: the only outbound exception is the DHCPv4 client talking to
+	// the broadcast address; the firewall's own "dhcp" option (UDP 67/68 to
+	// any address) stays off.
+	if v.fwOpts.Get("policy_out") != "DROP" || v.fwOpts.Get("dhcp") != "0" || len(v.fwRules) != 1 {
 		t.Fatalf("offline firewall: %v %v", v.fwOpts, v.fwRules)
+	}
+	r := v.fwRules[0]
+	if r.Get("action") != "ACCEPT" || r.Get("type") != "out" || r.Get("proto") != "udp" || r.Get("sport") != "68" || r.Get("dport") != "67" || r.Get("dest") != "255.255.255.255" {
+		t.Fatalf("offline DHCP rule: %v", r)
 	}
 }
 
@@ -468,6 +476,7 @@ func TestConfigValidation(t *testing.T) {
 		"bad node": {APIURL: "https://pve:8006", TokenID: "a@pve!b", TokenSecret: "x", Nodes: []string{"n/../x"}},
 		"range":    {APIURL: "https://pve:8006", TokenID: "a@pve!b", TokenSecret: "x", Nodes: []string{"n"}, VMIDMin: 50, VMIDMax: 60},
 		"cidr":     {APIURL: "https://pve:8006", TokenID: "a@pve!b", TokenSecret: "x", Nodes: []string{"n"}, AllowPrivate: []string{"lan"}},
+		"deny":     {APIURL: "https://pve:8006", TokenID: "a@pve!b", TokenSecret: "x", Nodes: []string{"n"}, DenyNets: []string{"lan"}},
 	}
 	for name, c := range cases {
 		if _, err := New(driver.Env{}, c); err == nil {
