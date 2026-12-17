@@ -10,7 +10,7 @@ One agent runs per host (a homelab server, a spare PC, a Mac mini, a Pi with pho
 | `docker-qemu` | one container per VM (QEMU in Docker, e.g. dockur/windows) | Linux + Docker | tested (Linux + Windows guests) |
 | `lxc` | Linux system containers via Incus | Linux + Incus | tested with Incus 6.0 |
 | `incus-vm` | Linux VMs via Incus (type virtual-machine) | Linux + Incus | tested with Incus 6.0 |
-| `android` | redroid / Cuttlefish | Linux | redroid tested; Cuttlefish unit tested |
+| `android` | redroid / Cuttlefish / Android Emulator (Google Play images) | Linux (emulator: x86_64 + KVM, macOS) | redroid tested; Cuttlefish and emulator unit tested |
 | `orchard` | macOS VMs via Orchard/Tart (2 per Mac) | macOS | see `internal/driver/orchard` |
 | `usb-phone` | physical phones over USB | Linux/macOS | see `internal/driver/usbphone` |
 
@@ -114,7 +114,7 @@ Devices of different users share a node, so the agent keeps them apart:
 - **Inbound:** forwarded device ports only accept the dashboard and private networks (`allowed_sources`).
 - **adb:** redroid devices require adb authentication with the owner's keys (see `docs/drivers/android.md`).
 
-- **Network policy per device:** `internet` (default; with `deploy/host-isolation.sh` private networks are blocked) or `offline`. Offline devices sit on separate networks without any forwarding: the Docker network `tossbox-offline` (internal), the libvirt network `tossbox-offline` (no `<forward>`, no DNS) and the Incus bridge `tb-incus-off` (no NAT). They have no internet and no DNS, but users still reach them through their forwarded services and Guacamole, because those connections start on the node. Supported by docker-qemu, android (redroid), browser, libvirt (network mode) and lxc.
+- **Network policy per device:** `internet` (default; with `deploy/host-isolation.sh` private networks are blocked) or `offline`. Offline devices sit on separate networks without any forwarding: the Docker network `tossbox-offline` (internal), the libvirt network `tossbox-offline` (no `<forward>`, no DNS) and the Incus bridge `tb-incus-off` (no NAT). They have no internet and no DNS, but users still reach them through their forwarded services and Guacamole, because those connections start on the node. Supported by docker-qemu, android (redroid; emulator as root on Linux via a network namespace), browser, libvirt (network mode) and lxc.
   - lxc containers provision online first: they boot on the normal network until cloud-init has finished (the `images:` cloud variants install the SSH server on first boot), then the agent moves them to `tb-incus-off` and restarts them (`offline_provision_timeout`, default 15m).
   - VMs and the other containers are offline from the first boot: templates that install packages on first boot (`cloudinit.packages`, desktop templates) can't finish there.
 
@@ -147,6 +147,7 @@ The dashboard lists the backups each device should have (`DeviceSpec.backups`); 
 | docker-qemu | copy of the device directory (disk image, dockur storage) | container paused |
 | android (redroid) | copy of the device's `/data` directory | container paused |
 | lxc, incus-vm | Incus snapshot `tb-backup-<id>` in the instance's storage pool | instance frozen |
+| android (emulator) | copy of the AVD directory (node-local) | emulator process paused |
 
 Copies keep sparse files sparse and are reflinked on btrfs/xfs. A restore powers the device off, puts the backup in place and starts the device again (if its power is on); if the password was reset after the backup, the current password is applied again. The browser, orchard and usb-phone drivers don't support backups.
 
