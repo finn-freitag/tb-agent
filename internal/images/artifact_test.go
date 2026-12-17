@@ -3,6 +3,8 @@ package images
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"io"
 	"log/slog"
@@ -88,5 +90,52 @@ func TestFetchArtifact(t *testing.T) {
 	}
 	if _, err := s.Fetch(ctx, &agentv1.ImageSpec{Url: "artifact:../x"}, nil); err == nil {
 		t.Fatal("invalid id accepted")
+	}
+}
+
+func TestFetchArtifactCacheChecksSHA(t *testing.T) {
+	artifact.Reserve = 0
+	srv := artifacttest.New()
+	cl := artifact.NewClient(srv.Start(t), nil)
+	s, err := New(t.TempDir(), slog.New(slog.NewTextHandler(io.Discard, nil)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SetArtifacts(cl)
+	ctx := context.Background()
+	disk := "QFI\xfb" + strings.Repeat("\x00", 4096)
+	data, content := compressed(t, "zstd", func(_ context.Context, w io.Writer) error { _, err := io.WriteString(w, disk); return err })
+	srv.Put("img-1", &agentv1.ArtifactInfo{Kind: agentv1.ArtifactKind_ARTIFACT_KIND_IMAGE, Format: "qcow2", Compression: "zstd"}, data, content)
+	srv.Allow("img-1", "down", "t")
+	sum := sha256.Sum256(data)
+	good := hex.EncodeToString(sum[:])
+	spec := &agentv1.ImageSpec{Url: "artifact:img-1", Format: "qcow2", DownloadToken: "t", Sha256: good}
+	if _, err := s.Fetch(ctx, spec, nil); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Fetch(ctx, spec, nil); err != nil || srv.Downloads != 1 {
+		t.Fatalf("matching digest: %v downloads=%d", err, srv.Downloads)
+	}
+	// Someone replaced the cached file (or the cache belongs to another
+	// content): a spec with another digest must not get it.
+	spec.Sha256 = strings.Repeat("0", 64)
+	if _, err := s.Fetch(ctx, spec, nil); err == nil {
+		t.Fatal("cached image served for a different sha256")
+	}
+	if _, ok := cachedArtifact(s.ArtifactCachePath("img-1")); ok {
+		t.Fatal("stale cache kept")
+	}
+}
+
+func TestDecompressLimitWithoutAnnouncedSize(t *testing.T) {
+	artifact.Reserve = 0
+	dir := t.TempDir()
+	if got := decompressLimit(123, dir); got != 123 {
+		t.Fatalf("announced size ignored: %d", got)
+	}
+	got := decompressLimit(0, dir)
+	free := artifact.FreeBytes(dir)
+	if got <= 0 || (free >= 0 && got > free) {
+		t.Fatalf("limit %d with %d free", got, free)
 	}
 }

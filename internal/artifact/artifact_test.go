@@ -282,3 +282,33 @@ func TestDownloadResumeStaleOffset(t *testing.T) {
 		t.Fatal("content differs")
 	}
 }
+
+func TestDecompressRefusesHugeZstdWindow(t *testing.T) {
+	// An empty frame whose header asks for a 1 GiB window (15 bytes of
+	// input made the decoder allocate half a GiB).
+	frame := []byte{0x28, 0xb5, 0x2f, 0xfd, 0x00, 20 << 3, 0x01, 0x00, 0x00}
+	r, done, err := artifact.Decompress(bytes.NewReader(frame), artifact.CompressionZstd)
+	if err == nil {
+		defer done()
+		_, err = io.ReadAll(r)
+	}
+	if err == nil {
+		t.Fatal("a frame asking for a 1 GiB window was decoded")
+	}
+	// Normal payloads still work.
+	p, err := artifact.NewPayload(context.Background(), artifact.CompressionZstd, func(ctx context.Context, w io.Writer) error {
+		_, err := w.Write(bytes.Repeat([]byte("x"), 1<<20))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, done, err = artifact.Decompress(p, artifact.CompressionZstd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	if n, err := io.Copy(io.Discard, r); err != nil || n != 1<<20 {
+		t.Fatalf("%d %v", n, err)
+	}
+}

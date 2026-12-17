@@ -205,6 +205,14 @@ func percent(done, total int64) int64 {
 // exports and extracted restores. Partial restore downloads stay (they are
 // resumed) and so do captured images that wait for their upload.
 func (m *Manager) cleanTransfers() {
+	m.cleanTransfersAt(time.Now())
+}
+
+// stalePartial: partial restore downloads older than this are not resumed
+// (the dashboard's tokens and the artifact itself expire too).
+const stalePartial = 72 * time.Hour
+
+func (m *Manager) cleanTransfersAt(now time.Time) {
 	entries, err := os.ReadDir(m.transferRoot())
 	if err != nil {
 		return
@@ -219,8 +227,13 @@ func (m *Manager) cleanTransfers() {
 	}
 	for _, e := range entries {
 		n := e.Name()
-		if keep[n] || (strings.HasPrefix(n, "restore-") && (strings.HasSuffix(n, ".part") || strings.HasSuffix(n, ".part.json"))) {
+		if keep[n] {
 			continue
+		}
+		if strings.HasPrefix(n, "restore-") && (strings.HasSuffix(n, ".part") || strings.HasSuffix(n, ".part.json")) {
+			if fi, err := e.Info(); err == nil && now.Sub(fi.ModTime()) < stalePartial {
+				continue
+			}
 		}
 		_ = os.RemoveAll(filepath.Join(m.transferRoot(), n))
 	}

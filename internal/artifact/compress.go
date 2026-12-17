@@ -75,6 +75,15 @@ func (c *countWriter) Write(b []byte) (int, error) {
 	return n, err
 }
 
+// Limits for untrusted zstd streams: the encoder here uses an 8 MiB window,
+// but a frame header can ask for a window of up to 1 GiB, and the decoder
+// allocates what the header announces (a 15 KB file made it allocate half a
+// GiB).
+const (
+	maxZstdWindow = 64 << 20
+	maxZstdMemory = 256 << 20
+)
+
 // Decompress wraps r according to compression. The returned closer frees
 // decoder resources.
 func Decompress(r io.Reader, compression string) (io.Reader, func(), error) {
@@ -82,7 +91,7 @@ func Decompress(r io.Reader, compression string) (io.Reader, func(), error) {
 	case CompressionNone:
 		return r, func() {}, nil
 	case CompressionZstd:
-		dec, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(1<<30), zstd.WithDecoderLowmem(true))
+		dec, err := zstd.NewReader(r, zstd.WithDecoderConcurrency(1), zstd.WithDecoderMaxWindow(maxZstdWindow), zstd.WithDecoderMaxMemory(maxZstdMemory), zstd.WithDecoderLowmem(true))
 		if err != nil {
 			return nil, nil, err
 		}

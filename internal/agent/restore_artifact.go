@@ -76,6 +76,11 @@ func describe(drv, backend, arch string) string {
 	return drv + "/" + arch
 }
 
+// restoreStem is the staging name of a device's restore of an artifact.
+func restoreStem(deviceID, artifactID string) string {
+	return "restore-" + deviceID + "-" + artifactID
+}
+
 // restoreArtifact applies spec.restore (with an artifact). existing tells
 // whether the device exists on the node. It returns true if the restore
 // finished (successfully or not) and false if it is on hold (rejected
@@ -152,8 +157,11 @@ func (m *Manager) restoreArtifact(ctx context.Context, d *device, drv driver.Dri
 		finish(err, 0)
 		return true
 	}
-	part := filepath.Join(m.transferRoot(), "restore-"+id+".part")
-	tree := filepath.Join(m.transferRoot(), "restore-"+id+".d")
+	// Per device: two devices restoring the same artifact (or one device
+	// restoring it again) must not share partial downloads or trees.
+	stem := restoreStem(d.id, id)
+	part := filepath.Join(m.transferRoot(), stem+".part")
+	tree := filepath.Join(m.transferRoot(), stem+".d")
 	cleanup := func() { _ = os.Remove(part); _ = os.Remove(part + ".json"); _ = os.RemoveAll(tree) }
 
 	m.log.Info("restoring from artifact", "device", d.id, "artifact", id, "existing", existing)

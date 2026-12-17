@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 
@@ -35,7 +36,15 @@ func (s *Store) fetchArtifact(ctx context.Context, id string, img *agentv1.Image
 	dir := s.ArtifactCachePath(id)
 	defer s.lock(dir)()
 	if p, ok := cachedArtifact(dir); ok {
-		return p, nil
+		if cacheMatches(dir, img.GetSha256()) {
+			return p, nil
+		}
+		// The spec names a digest the cached copy was not verified
+		// against (or nothing is recorded): fetch it again.
+		s.log.Warn("cached image artifact does not match the expected sha256; fetching it again", "artifact", id)
+		if err := os.RemoveAll(dir); err != nil {
+			return "", err
+		}
 	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
@@ -78,7 +87,7 @@ func (s *Store) fetchArtifact(ctx context.Context, id string, img *agentv1.Image
 		}
 		_ = os.RemoveAll(tmp)
 	case artifact.FormatQcow2, artifact.FormatRaw, artifact.FormatVHDX:
-		limit := h.GetContentSizeBytes()
+		limit := decompressLimit(h.GetContentSizeBytes(), dir)
 		tmp := filepath.Join(dir, "image.tmp")
 		if _, err := artifact.DecompressFile(part, tmp, comp, limit); err != nil {
 			return "", fmt.Errorf("images: artifact %s: %w", id, err)
@@ -90,8 +99,40 @@ func (s *Store) fetchArtifact(ctx context.Context, id string, img *agentv1.Image
 		return "", fmt.Errorf("images: artifact %s has unsupported format %q", id, format)
 	}
 	_ = os.Remove(part)
+	// What the payload was verified against, for cache hits.
+	if err := os.WriteFile(filepath.Join(dir, shaRecord), []byte(h.GetSha256()), 0o600); err != nil {
+		return "", err
+	}
 	p, _ := cachedArtifact(dir)
 	return p, nil
+}
+
+const shaRecord = "payload.sha256"
+
+// cacheMatches: a cached artifact may be used if the spec names no digest or
+// the recorded, verified digest equals it.
+func cacheMatches(dir, want string) bool {
+	want = strings.TrimPrefix(strings.TrimSpace(want), "sha256:")
+	if want == "" {
+		return true
+	}
+	got, err := os.ReadFile(filepath.Join(dir, shaRecord))
+	return err == nil && strings.EqualFold(strings.TrimSpace(string(got)), want)
+}
+
+// decompressLimit bounds the decompressed size of an image: the announced
+// content size or, if the artifact announces none (0), what fits on the
+// disk next to the transfer reserve, like the tar path. A bomb must not be
+// able to fill the disk.
+func decompressLimit(announced int64, dir string) int64 {
+	if announced > 0 {
+		return announced
+	}
+	free := artifact.FreeBytes(dir)
+	if free < 0 {
+		return 1 << 40
+	}
+	return max(free-artifact.Reserve, 1)
 }
 
 func cachedArtifact(dir string) (string, bool) {
