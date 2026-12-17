@@ -652,7 +652,10 @@ func imageFormat(p string) (string, error) {
 }
 
 // ensureBase returns the cached read-only VHDX of the image, converting it
-// with qemu-img on first use (VHDX files are used as they are).
+// with qemu-img on first use (VHDX files are used as they are). The cache
+// key is url and sha256 only: like the agent's image cache (internal/images)
+// and the libvirt driver's base volumes, a moving URL ("latest") stays
+// pinned to its first download until a new sha256 is pinned.
 func (d *Driver) ensureBase(ctx context.Context, img *agentv1.ImageSpec, local string, report driver.Reporter) (string, error) {
 	h := sha256.Sum256([]byte(img.GetUrl() + "|" + img.GetSha256()))
 	dst := filepath.Join(d.basesDir(), "tb-base-"+hex.EncodeToString(h[:8])+".vhdx")
