@@ -7,11 +7,13 @@ import (
 	"context"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"syscall"
@@ -93,11 +95,14 @@ func TestMAC(t *testing.T) {
 }
 
 func TestFirewallRules(t *testing.T) {
-	r := firewallRules(netip.MustParsePrefix("10.77.0.0/16"))
+	taps := map[string]tapInfo{"tbm0": {Guest: netip.MustParseAddr("10.77.0.2")}, "tbm1": {Guest: netip.MustParseAddr("10.77.0.6"), Offline: true}}
+	r := firewallRules(netip.MustParsePrefix("10.77.0.0/16"), taps)
 	for _, want := range []string{
-		"delete table inet tossbox_microvm", "set offline { type ifname; }",
+		"delete table inet tossbox_microvm", `set offline { type ifname; elements = { "tbm1" }; }`,
+		`set guests { type ifname . ipv4_addr; elements = { "tbm0" . 10.77.0.2, "tbm1" . 10.77.0.6 }; }`,
 		`iifname "tbm*" ct state established,related accept`, `iifname "tbm*" drop`,
-		`oifname "tbm*" drop`, "iifname @offline drop", "ip daddr { 0.0.0.0/8, 10.0.0.0/8", "192.168.0.0/16",
+		`iifname "tbm*" meta nfproto != ipv4 drop`, `iifname "tbm*" iifname . ip saddr != @guests drop`,
+		`oifname "tbm*" drop`, "iifname @offline drop", `iifname "tbm*" accept`, "ip daddr { 0.0.0.0/8, 10.0.0.0/8", "192.168.0.0/16",
 		`ip saddr 10.77.0.0/16 oifname != "tbm*" masquerade`,
 	} {
 		if !strings.Contains(r, want) {
@@ -154,10 +159,10 @@ func (r *recorder) has(prefix string) bool {
 func TestHostNetCommands(t *testing.T) {
 	rec := &recorder{}
 	n := &hostNet{subnet: netip.MustParsePrefix("10.77.0.0/16"), run: rec.run}
-	if err := n.createTap(context.Background(), "tbm3", netip.MustParseAddr("10.77.0.13")); err != nil {
+	if err := n.createTap(context.Background(), "tbm3", netip.MustParseAddr("10.77.0.13"), netip.MustParseAddr("10.77.0.14")); err != nil {
 		t.Fatal(err)
 	}
-	for _, want := range []string{"ip tuntap add dev tbm3 mode tap", "ip addr add 10.77.0.13/30 dev tbm3", "ip link set tbm3 up"} {
+	for _, want := range []string{"ip tuntap add dev tbm3 mode tap", "ip addr add 10.77.0.13/30 dev tbm3", "ip link set tbm3 up", "nft add element inet tossbox_microvm guests { tbm3 . 10.77.0.14 }"} {
 		if !rec.has(want) {
 			t.Errorf("missing %q in %v", want, rec.cmds)
 		}
@@ -171,7 +176,7 @@ func TestHostNetCommands(t *testing.T) {
 	// A failing tap setup removes the half-created interface.
 	rec = &recorder{fail: map[string]bool{"ip addr add": true}}
 	n.run = rec.run
-	if err := n.createTap(context.Background(), "tbm4", netip.MustParseAddr("10.77.0.17")); err == nil {
+	if err := n.createTap(context.Background(), "tbm4", netip.MustParseAddr("10.77.0.17"), netip.MustParseAddr("10.77.0.18")); err == nil {
 		t.Fatal("expected error")
 	}
 	if !strings.HasPrefix(rec.cmds[len(rec.cmds)-1], "ip link del tbm4") {
@@ -353,16 +358,32 @@ func TestCPUMax(t *testing.T) {
 	}
 }
 
-func TestApplyCgroupUnlimitedRemoves(t *testing.T) {
+// Every VMM gets its own cgroup (so it is not part of the agent's service
+// unit), capped or not; only capped devices get a cpu.max.
+func TestApplyCgroupOwnCgroupForEveryDevice(t *testing.T) {
 	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "dev1"), 0o755); err != nil {
+	if err := applyCgroup(root, "free", 1234, 0, 4); err != nil {
 		t.Fatal(err)
 	}
-	if err := applyCgroup(root, "dev1", 1234, 0, 4); err != nil {
+	if b, err := os.ReadFile(filepath.Join(root, "free", "cgroup.procs")); err != nil || strings.TrimSpace(string(b)) != "1234" {
+		t.Fatalf("uncapped device not moved into its cgroup: %q %v", b, err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "free", "cpu.max")); err == nil {
+		t.Fatal("uncapped device got a cpu.max")
+	}
+	if err := applyCgroup(root, "capped", 4321, 25, 4); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(filepath.Join(root, "dev1")); err == nil {
-		t.Fatal("cgroup of an uncapped device not removed")
+	if b, _ := os.ReadFile(filepath.Join(root, "capped", "cpu.max")); string(b) != "100000 100000" {
+		t.Fatalf("cpu.max %q", b)
+	}
+	if b, _ := os.ReadFile(filepath.Join(root, "capped", "cgroup.procs")); strings.TrimSpace(string(b)) != "4321" {
+		t.Fatalf("cgroup.procs %q", b)
+	}
+	_ = os.Remove(filepath.Join(root, "free", "cgroup.procs")) // a real cgroup directory has no files to remove
+	removeCgroup(root, "free")
+	if _, err := os.Stat(filepath.Join(root, "free")); err == nil {
+		t.Fatal("cgroup not removed")
 	}
 }
 
@@ -913,4 +934,92 @@ func TestMergedParamsKeepSecurityKeysFromTemplate(t *testing.T) {
 	if got["microvm.backend"] != "cloud-hypervisor" || got["microvm.cmdline"] != "quiet" || got["other"] != "s" {
 		t.Errorf("spec params lost: %v", got)
 	}
+}
+
+// fakeNft is a stateful stand-in for nft: it remembers the ruleset that was
+// loaded and lists chains and sets from what the test says is "installed".
+type fakeNft struct {
+	mu        sync.Mutex
+	loaded    []string
+	installed bool
+	chains    string
+	offline   string
+	guests    string
+}
+
+func (f *fakeNft) run(_ context.Context, stdin, name string, args ...string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if name != "nft" {
+		return "", nil
+	}
+	switch {
+	case len(args) >= 2 && args[0] == "-f":
+		f.loaded = append(f.loaded, stdin)
+		f.installed, f.chains = true, "chains-v1"
+		f.offline, f.guests = "", ""
+		for _, m := range regexp.MustCompile(`"(tbm\d+)" \. ([0-9.]+)`).FindAllStringSubmatch(stdin, -1) {
+			f.guests += `"` + m[1] + `" . ` + m[2] + " "
+		}
+		if m := regexp.MustCompile(`set offline \{ type ifname; elements = \{ ([^}]*) \}`).FindStringSubmatch(stdin); m != nil {
+			f.offline = m[1]
+		}
+		return "", nil
+	case len(args) >= 2 && args[0] == "list" && args[1] == "chain":
+		if !f.installed {
+			return "", errors.New("no such table")
+		}
+		return f.chains + " " + args[len(args)-1], nil
+	case len(args) >= 2 && args[0] == "list" && args[1] == "set":
+		if !f.installed {
+			return "", errors.New("no such table")
+		}
+		if args[len(args)-1] == nftOfflineSet {
+			return "set offline { elements = { " + f.offline + " } }", nil
+		}
+		return "set guests { elements = { " + f.guests + " } }", nil
+	}
+	return "", nil
+}
+
+func TestEnsureFirewallRepairsTampering(t *testing.T) {
+	f := &fakeNft{}
+	n := &hostNet{subnet: netip.MustParsePrefix("10.77.0.0/16"), run: f.run}
+	n.track("tbm0", netip.MustParseAddr("10.77.0.2"), false)
+	n.track("tbm1", netip.MustParseAddr("10.77.0.6"), true)
+	ctx := context.Background()
+	ensure := func(want bool, why string) {
+		t.Helper()
+		created, err := n.ensureFirewall(ctx)
+		if err != nil || created != want {
+			t.Fatalf("%s: created=%v err=%v, want created=%v", why, created, err, want)
+		}
+	}
+	ensure(true, "first call replaces whatever is there")
+	if last := f.loaded[len(f.loaded)-1]; !strings.Contains(last, `"tbm1" . 10.77.0.6`) || !strings.Contains(last, `set offline { type ifname; elements = { "tbm1" }; }`) {
+		t.Fatalf("recreated ruleset lacks the set elements:\n%s", last)
+	}
+	ensure(false, "nothing changed")
+
+	f.chains = "chains-with-the-drop-rules-removed"
+	ensure(true, "rules changed")
+	ensure(false, "after repair")
+
+	f.offline = "" // somebody flushed the offline set: the device is online now
+	ensure(true, "offline set flushed")
+	f.guests = ""
+	ensure(true, "guest set flushed")
+	f.guests += `"tbm9" . 10.77.0.38 ` // an extra pair
+	ensure(true, "foreign set element")
+
+	f.installed = false // table deleted
+	ensure(true, "table deleted")
+	ensure(false, "after repair")
+	if len(f.loaded) < 6 {
+		t.Fatalf("loaded %d rulesets", len(f.loaded))
+	}
+
+	// A device that was stopped leaves the sets.
+	n.deleteTap(ctx, "tbm1")
+	ensure(true, "sets differ after delete (the fake keeps its elements)")
 }

@@ -9,6 +9,11 @@ Type=simple
 ExecStart=/usr/local/bin/tb-agent run -config /etc/tb-agent/node.yaml
 Restart=always
 RestartSec=5
+# Only the agent itself is stopped on restarts and upgrades: devices keep
+# running (microvm VMMs, nested emulators ...) and are adopted again by the
+# new agent process. The microvm driver additionally puts each VMM into its
+# own cgroup, outside this unit.
+KillMode=process
 # Needs access to the libvirt/Docker/Incus sockets; root is simplest. To run
 # unprivileged, use a dedicated user in the libvirt (and docker) groups.
 User=root

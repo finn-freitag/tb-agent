@@ -461,15 +461,12 @@ func (d *Driver) start(ctx context.Context, spec *agentv1.DeviceSpec, st *state,
 	if err != nil {
 		return fmt.Errorf("microvm: %s: %w", st.Backend, err)
 	}
-	created, err := d.net.ensureFirewall(ctx)
-	if err != nil {
+	d.adoptTaps()
+	if _, err := d.net.ensureFirewall(ctx); err != nil {
 		return err
 	}
-	if created {
-		d.restoreOfflineSet(ctx, st.ID)
-	}
-	host := netip.MustParseAddr(st.Host)
-	if err := d.net.createTap(ctx, st.Tap, host); err != nil {
+	host, guest := netip.MustParseAddr(st.Host), netip.MustParseAddr(st.Guest)
+	if err := d.net.createTap(ctx, st.Tap, host, guest); err != nil {
 		return fmt.Errorf("microvm: tap: %w", err)
 	}
 	if err := d.net.setOffline(ctx, st.Tap, offline); err != nil {
@@ -515,20 +512,24 @@ func (d *Driver) start(ctx context.Context, spec *agentv1.DeviceSpec, st *state,
 	return nil
 }
 
-// restoreOfflineSet re-adds the TAPs of running offline devices after the
-// ruleset had to be recreated.
-func (d *Driver) restoreOfflineSet(ctx context.Context, skip string) {
+// adoptTaps registers the TAPs of running devices with the firewall (after an
+// agent restart the VMMs and their TAPs are still there) so that recreating
+// or repairing the ruleset keeps their sets.
+func (d *Driver) adoptTaps() {
 	for _, s := range d.loadAll() {
-		if s.ID != skip && s.Offline && readPid(d.deviceDir(s.ID)) != 0 {
-			_ = d.net.setOffline(ctx, s.Tap, true)
+		if g, err := netip.ParseAddr(s.Guest); err == nil && readPid(d.deviceDir(s.ID)) != 0 {
+			d.net.track(s.Tap, g, s.Offline)
 		}
 	}
 }
 
-// watchFirewall recreates the ruleset if something flushed it while
-// devices run (every 30 s, only when a device is running).
+// firewallInterval is how often the ruleset is verified while devices run.
+const firewallInterval = 5 * time.Second
+
+// watchFirewall recreates the ruleset if something removed or changed it
+// (rules or set elements) while devices run.
 func (d *Driver) watchFirewall() {
-	for range time.Tick(30 * time.Second) {
+	for range time.Tick(firewallInterval) {
 		running := false
 		for _, s := range d.loadAll() {
 			if readPid(d.deviceDir(s.ID)) != 0 {
@@ -539,12 +540,12 @@ func (d *Driver) watchFirewall() {
 		if !running {
 			continue
 		}
+		d.adoptTaps()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		if created, err := d.net.ensureFirewall(ctx); err != nil {
 			d.log.Warn("firewall check failed", "err", err)
 		} else if created {
-			d.log.Warn("firewall rules were missing, recreated")
-			d.restoreOfflineSet(ctx, "")
+			d.log.Warn("firewall rules were missing or changed, recreated")
 		}
 		cancel()
 	}
