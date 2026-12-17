@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -642,6 +643,9 @@ func TestInjectSeed(t *testing.T) {
 		if err := d.injectSeed(context.Background(), disk, "/dev/vda1", seed); err != nil {
 			t.Fatal(err)
 		}
+		if fi, _ := os.Stat(disk); os.Geteuid() == 0 && fi.Sys().(*syscall.Stat_t).Uid != 0 {
+			t.Fatal("the disk stayed owned by the unprivileged user")
+		}
 		dbg, _ := lookPath("debugfs")
 		out, err := exec.Command(dbg, "-R", "cat "+seedDir+"/meta-data", fmt.Sprintf("%s?offset=%d", disk, startLBA*512)).Output()
 		if err != nil || !strings.Contains(string(out), fmt.Sprintf("i-%d", round+1)) {
@@ -893,5 +897,20 @@ func TestCaptureTreatsGuestDiskAsRaw(t *testing.T) {
 	}
 	if i, err := qimg.Check(context.Background(), out.Path, "qcow2"); err != nil || !i.Standalone() {
 		t.Fatalf("captured image not standalone: %v", err)
+	}
+}
+
+func TestMergedParamsKeepSecurityKeysFromTemplate(t *testing.T) {
+	tpl := map[string]string{"microvm.kernel": "/opt/vmlinux", "microvm.kernel_sha256": "aa", "microvm.backend": "firecracker", "other": "t"}
+	spec := map[string]string{
+		"microvm.kernel": "/etc/shadow", "microvm.firmware": "https://evil/fw", "microvm.firmware_sha256": "bb", "microvm.kernel_sha256": "cc",
+		"microvm.backend": "cloud-hypervisor", "microvm.cmdline": "quiet", "other": "s",
+	}
+	got := mergedParams(tpl, spec)
+	if got["microvm.kernel"] != "/opt/vmlinux" || got["microvm.kernel_sha256"] != "aa" || got["microvm.firmware"] != "" || got["microvm.firmware_sha256"] != "" {
+		t.Errorf("boot files taken from the spec: %v", got)
+	}
+	if got["microvm.backend"] != "cloud-hypervisor" || got["microvm.cmdline"] != "quiet" || got["other"] != "s" {
+		t.Errorf("spec params lost: %v", got)
 	}
 }
