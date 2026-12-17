@@ -7,7 +7,7 @@ Virtual Android devices with two sub-backends:
 
 The backend is chosen by the device param `backend`, otherwise the template param `android.backend`, otherwise `default_backend`. An existing device always stays on the backend it was created with.
 
-Status: **redroid tested** (Android 15 `_64only` image on Ubuntu 26.04, kernel 7.0 with binderfs only, i.e. no `/dev/binder` nodes: boot, adb through the gateway, internet, delete). Cuttlefish is unit tested only (fake `launch_cvd`).
+Status: **redroid tested** (Android 15 `_64only` image on Ubuntu 26.04, kernel 7.0 with binderfs only, i.e. no `/dev/binder` nodes: boot, adb through the gateway, internet, delete). Cuttlefish and the emulator backend are unit tested only (fake `launch_cvd`, fake emulator and SDK repository; no real emulator boot was possible on the development host).
 
 ## Config
 
@@ -35,6 +35,18 @@ drivers:
       runtime_dir: /var/lib/tb-agent/android/cuttlefish
       max_instances: 4
       extra_args: []
+    emulator:
+      enabled: false
+      accept_android_sdk_license: false   # true: the agent downloads the emulator and system images
+      sdk_root: ""               # default <data_dir>/sdk
+      runtime_dir: ""            # default <data_dir>/emulator (per device AVD, logs)
+      base_port: 5554            # instance N: console 5554+2(N-1), adb next port, both on 127.0.0.1
+      max_instances: 4
+      gpu_mode: swiftshader_indirect   # software rendering; "host" uses the host GPU
+      width: 1080
+      height: 1920
+      dpi: 420
+      extra_args: []
 ```
 
 If neither backend is enabled explicitly, redroid is enabled. Only healthy backends are reported in the capabilities' `backends`.
@@ -60,6 +72,20 @@ If neither backend is enabled explicitly, redroid is enabled. Only healthy backe
 - **Warning:** `adb root` works on redroid images, and the container is privileged, so whoever has adb access effectively has root on the node. Keep `adb_auth` on. The dashboard also refuses public ADB exposure unless an admin enables **Allow public ADB**. Prefer the `tailscale` or `none` exposure, keep `allowed_sources` tight, and use dedicated nodes for Android if other users get devices.
 
 Backups of redroid devices (`/data` copies) stay on the node: `/data` needs app uids, special files and symlinks that the artifact tar format can't carry, so the android driver doesn't report `backup_artifacts`, `image_capture` or `resize`.
+
+## Emulator (AVD, Google Play images)
+
+The official Android Emulator with `google_apis_playstore` system images (Play Store and Play Services; not rootable), one headless process per device (`-no-window`, no audio).
+
+- **Host requirements:** x86_64 Linux with `/dev/kvm` (Google publishes no Linux arm64 emulator; arm64 template variants are for macOS/Apple silicon nodes), or macOS. The backend only appears in the capabilities if these hold and the emulator is installed or `accept_android_sdk_license` is set.
+- **SDK download:** with `accept_android_sdk_license: true` the node's admin accepts the [Android SDK license](https://developer.android.com/studio/terms). The agent then fetches the repository manifests from `dl.google.com` (or `repository`, a mirror), downloads the `emulator` package and the system image named by the template (`url: sdk:system-images;android-35;google_apis_playstore;x86_64`) into `sdk_root`, verifies the SHA-1 from the manifest and unpacks them. Downloads are done once and shared by all devices; the license acceptance is logged. Without the flag nothing is downloaded and devices need a preinstalled SDK. Each system image is several GB: check the disk.
+- **Devices** get an AVD created directly (what `avdmanager` writes: `config.ini` with `hw.cpu.ncore`, `hw.ramSize`, `disk.dataPartition.size`, display size, `PlayStore.enabled`). `ANDROID_AVD_HOME` and `ANDROID_EMULATOR_HOME` are per device under `<runtime_dir>/<id>`, so devices don't share state. Every boot is a cold boot (`-no-snapshot`).
+- **Access:** adb on the instance's loopback port, forwarded by the agent core like Cuttlefish; no VNC, use scrcpy over adb. Readiness is `sys.boot_completed` over adb.
+- **adb keys:** Play images enforce adb authentication. The emulator hands its guest one key (`$ANDROID_EMULATOR_HOME/adbkey.pub`), and the driver writes the agent's key there, so readiness works. The owner's keys (`adb_authorized_keys`) can **not** be installed this way (the guest accepts only that one key and Play images are not rootable), so users can't connect with their own adb key yet. Use a dashboard-brokered connection or a non-Play template where adb needs no key. This is the main known limitation.
+- **Network policy:** `internet` uses the host network (the emulator's NAT; the guest can reach what the host reaches, so use `deploy/host-isolation.sh`). `offline` starts the emulator in its own network namespace (`unshare --net`, loopback brought up), so it has no network at all; the agent reaches adb through a forwarder that dials inside the namespace. Offline needs Linux and the agent running as root; otherwise the policy isn't offered for this backend.
+- **Resources:** `-memory`-equivalent `hw.ramSize`, `hw.cpu.ncore` and the data partition size come from the device's resources. GPU sharing isn't supported (software rendering by default).
+- **Backups:** a copy of the AVD directory (config and qcow2 overlays), the process group paused (SIGSTOP) during the copy. The overlays reference the SDK's system image, so backups are node-local and no `backup_artifacts` are reported. **Resize:** vCPU/RAM while stopped (`config.ini`); disk and live resize aren't possible. No image capture.
+- **Stopping:** SIGTERM to the process group (30 s), then SIGKILL. A device whose emulator exits within 5 s of start (no KVM, broken AVD, port in use) fails with the tail of `<runtime_dir>/<id>/emulator.log`.
 
 ## Cuttlefish
 

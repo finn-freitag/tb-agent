@@ -67,7 +67,9 @@ drivers:
   # Other drivers (see README):
   # docker-qemu: {}
   # lxc: {}
-  # android: {}
+  # android: {}      # redroid by default; the Android Emulator (Google Play images):
+  # android:
+  #   emulator: { enabled: true, accept_android_sdk_license: false }  # true = download the SDK from Google
   # orchard: {}
   # usb-phone: {}
 
