@@ -28,6 +28,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/dockerapi"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/hostinfo"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 	"gopkg.in/yaml.v3"
 )
@@ -521,6 +522,11 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		// raw disk inside): qemux picks the format by /boot.<ext>.
 		if ext := detectExt(src); ext != "" {
 			p.setBootExt(d, ext)
+		}
+		if filepath.Ext(p.BootFile) == ".qcow2" {
+			if _, err := qimg.Check(ctx, src, "qcow2"); err != nil {
+				return fmt.Errorf("docker-qemu: image: %w", err)
+			}
 		}
 		report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Creating disk")
 		if err := copyFile(src, p.BootFile); err != nil {

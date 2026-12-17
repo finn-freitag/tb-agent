@@ -17,6 +17,7 @@ import (
 
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/fsutil"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
 var (
@@ -297,7 +298,7 @@ func (d *Driver) restoreInto(ctx context.Context, spec *agentv1.DeviceSpec, dir 
 			return fmt.Errorf("libvirt: power off: %w", err)
 		}
 	}
-	if err := d.uploadDisk(lv, spec, src, meta, progress); err != nil {
+	if err := d.uploadDisk(ctx, lv, spec, src, meta, progress); err != nil {
 		return err
 	}
 	return d.restoreFirmwareState(ld, dir, meta)
@@ -346,11 +347,31 @@ func (d *Driver) restoreFirmwareState(ld *liveDomain, dir string, meta *vmMeta) 
 	return nil
 }
 
+// checkDisk refuses a backup disk that refers to other host files: its
+// qcow2 header must name no backing file (meta.BasePath: exactly the
+// recorded base image) and no external data file. The backup directory can
+// come from an artifact, i.e. from a stranger's machine.
+func checkDisk(ctx context.Context, path string, meta *vmMeta) error {
+	var err error
+	if meta.BasePath != "" {
+		_, err = qimg.CheckOverlay(ctx, path, meta.BasePath)
+	} else {
+		_, err = qimg.Check(ctx, path, "qcow2")
+	}
+	if err != nil {
+		return fmt.Errorf("libvirt: backup disk: %w", err)
+	}
+	return nil
+}
+
 // uploadDisk replaces the device disk with a backup's disk.qcow2 and grows
 // it to the spec's storage size if that is larger.
-func (d *Driver) uploadDisk(lv *golibvirt.Libvirt, spec *agentv1.DeviceSpec, src string, meta *vmMeta, progress func(string)) error {
+func (d *Driver) uploadDisk(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv1.DeviceSpec, src string, meta *vmMeta, progress func(string)) error {
 	fi, err := os.Stat(src)
 	if err != nil {
+		return err
+	}
+	if err := checkDisk(ctx, src, meta); err != nil {
 		return err
 	}
 	if meta.BasePath != "" {
@@ -435,6 +456,8 @@ func (d *Driver) ExportBackup(ctx context.Context, spec *agentv1.DeviceSpec, b d
 		if err := d.flatten(ctx, lv, spec.DeviceId, filepath.Join(b.Dir, backupDisk), meta, filepath.Join(out, backupDisk), progress); err != nil {
 			return nil, err
 		}
+	} else if err := checkDisk(ctx, filepath.Join(b.Dir, backupDisk), meta); err != nil {
+		return nil, err
 	} else if err := linkOrCopy(filepath.Join(b.Dir, backupDisk), filepath.Join(out, backupDisk)); err != nil {
 		return nil, err
 	}
@@ -460,6 +483,9 @@ func (d *Driver) ExportBackup(ctx context.Context, spec *agentv1.DeviceSpec, b d
 // uploaded next to its base image as a temporary volume, cloned (libvirt
 // runs qemu-img convert, which flattens the backing chain) and downloaded.
 func (d *Driver) flatten(ctx context.Context, lv *golibvirt.Libvirt, id, overlay string, meta *vmMeta, dst string, progress func(string)) error {
+	if err := checkDisk(ctx, overlay, meta); err != nil {
+		return err
+	}
 	if _, err := lv.StorageVolLookupByPath(meta.BasePath); err != nil {
 		return fmt.Errorf("libvirt: the base image %s is no longer in the storage pool", meta.BasePath)
 	}
@@ -520,6 +546,9 @@ func (d *Driver) ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir
 	if meta.Arch != "" && meta.Arch != d.arch {
 		return fmt.Errorf("libvirt: the backup is for %s guests, this node runs %s", meta.Arch, d.arch)
 	}
+	if err := checkDisk(ctx, filepath.Join(dir, backupDisk), meta); err != nil {
+		return err
+	}
 	lv, err := d.conn()
 	if err != nil {
 		return err
@@ -539,7 +568,7 @@ func (d *Driver) createFromBackup(ctx context.Context, lv *golibvirt.Libvirt, sp
 	if err != nil {
 		return err
 	}
-	if err := d.uploadDisk(lv, spec, filepath.Join(dir, backupDisk), meta, progress); err != nil {
+	if err := d.uploadDisk(ctx, lv, spec, filepath.Join(dir, backupDisk), meta, progress); err != nil {
 		return err
 	}
 	pool, err := lv.StoragePoolLookupByName(d.cfg.StoragePool)

@@ -16,7 +16,6 @@ package libvirt
 import (
 	"context"
 	"crypto/sha256"
-	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -38,6 +37,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/hostinfo"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
 // Config is the drivers.libvirt section of node.yaml.
@@ -492,7 +492,7 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	if err != nil {
 		return golibvirt.Domain{}, err
 	}
-	basePath, baseFormat, virtSize, err := d.ensureBase(lv, pool, tpl.GetImage(), local, report)
+	basePath, baseFormat, virtSize, err := d.ensureBase(ctx, lv, pool, tpl.GetImage(), local, report)
 	if err != nil {
 		return golibvirt.Domain{}, err
 	}
@@ -550,6 +550,7 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 
 	// 4. Domain.
 	p := d.domainParams(spec, host, diskPath, isoPath)
+	p.BasePath, p.BaseFormat = basePath, baseFormat
 	domXML, err := renderDomain(p)
 	if err != nil {
 		return golibvirt.Domain{}, err
@@ -653,8 +654,8 @@ func (d *Driver) domainParams(spec *agentv1.DeviceSpec, host *hostSetup, diskPat
 
 // ensureBase uploads the base image into the pool once and returns its path,
 // format and virtual size.
-func (d *Driver) ensureBase(lv *golibvirt.Libvirt, pool golibvirt.StoragePool, img *agentv1.ImageSpec, local string, report driver.Reporter) (string, string, uint64, error) {
-	format, virt, err := probeImage(local)
+func (d *Driver) ensureBase(ctx context.Context, lv *golibvirt.Libvirt, pool golibvirt.StoragePool, img *agentv1.ImageSpec, local string, report driver.Reporter) (string, string, uint64, error) {
+	format, virt, err := probeImage(ctx, local)
 	if err != nil {
 		return "", "", 0, err
 	}
@@ -721,22 +722,20 @@ func (c *countingReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
-// probeImage detects qcow2 vs raw and returns the virtual disk size.
-func probeImage(p string) (string, uint64, error) {
-	f, err := os.Open(p)
+// probeImage detects qcow2 vs raw and returns the virtual disk size. Images
+// that refer to other files (backing file, external data file) are refused:
+// libvirt/QEMU would open that path as root.
+func probeImage(ctx context.Context, p string) (string, uint64, error) {
+	info, err := qimg.Probe(p)
 	if err != nil {
 		return "", 0, err
 	}
-	defer f.Close()
-	hdr := make([]byte, 32)
-	if _, err := io.ReadFull(f, hdr); err == nil && string(hdr[:4]) == "QFI\xfb" {
-		return "qcow2", binary.BigEndian.Uint64(hdr[24:32]), nil
+	if info.Format == "qcow2" {
+		if info, err = qimg.Check(ctx, p, "qcow2"); err != nil {
+			return "", 0, fmt.Errorf("libvirt: base image: %w", err)
+		}
 	}
-	fi, err := f.Stat()
-	if err != nil {
-		return "", 0, err
-	}
-	return "raw", uint64(fi.Size()), nil
+	return info.Format, info.VirtualSize, nil
 }
 
 // Destroy implements driver.Driver.

@@ -3,6 +3,7 @@
 package microvm
 
 import (
+	"bytes"
 	"context"
 	"encoding/binary"
 	"encoding/json"
@@ -20,6 +21,7 @@ import (
 
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
 func testDriver(t *testing.T, cfg Config) *Driver {
@@ -803,5 +805,93 @@ func TestArtifactBackend(t *testing.T) {
 	_ = d.save(&state{ID: "ab", Backend: CloudHypervisor})
 	if b := d.ArtifactBackend(spec); b != CloudHypervisor {
 		t.Fatalf("backend of an existing device: %q", b)
+	}
+}
+
+// qcowWithBacking is a qcow2 file naming backing as its backing file.
+func qcowWithBacking(t *testing.T, path, backing string) {
+	t.Helper()
+	if qi, err := lookPath("qemu-img"); err == nil {
+		if out, err := exec.Command(qi, "create", "-q", "-f", "qcow2", "-b", backing, "-F", "raw", path).CombinedOutput(); err != nil {
+			t.Fatalf("%v %s", err, out)
+		}
+		return
+	}
+	b := make([]byte, 4096)
+	copy(b, "QFI\xfb")
+	binary.BigEndian.PutUint32(b[4:], 3)
+	binary.BigEndian.PutUint64(b[8:], 512)
+	binary.BigEndian.PutUint32(b[16:], uint32(len(backing)))
+	binary.BigEndian.PutUint64(b[24:], 8<<20)
+	binary.BigEndian.PutUint32(b[100:], 104)
+	copy(b[512:], backing)
+	if err := os.WriteFile(path, b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestCopyDiskRefusesBackingFile(t *testing.T) {
+	d := testDriver(t, Config{})
+	src := filepath.Join(t.TempDir(), "evil.qcow2")
+	qcowWithBacking(t, src, "/etc/hostname")
+	dst := filepath.Join(t.TempDir(), "disk.raw")
+	err := d.copyDisk(context.Background(), src, dst, func(string) {})
+	if err == nil || !strings.Contains(err.Error(), "backing file") {
+		t.Fatalf("image with a backing file accepted: %v", err)
+	}
+	if _, err := os.Stat(dst); err == nil {
+		t.Fatal("disk was created")
+	}
+}
+
+// A guest can write a qcow2 header naming a host file into its raw disk;
+// capturing must keep those bytes as they are (convert -f raw), not follow
+// the header.
+func TestCaptureTreatsGuestDiskAsRaw(t *testing.T) {
+	qi, err := lookPath("qemu-img")
+	if err != nil {
+		t.Skip("qemu-img not installed")
+	}
+	d := testDriver(t, Config{})
+	spec := &agentv1.DeviceSpec{DeviceId: "c1", Hostname: "h", Resources: &agentv1.Resources{Vcpus: 1, RamMb: 256}}
+	st, rel, _ := d.newState("c1", CloudHypervisor, &bootPlan{Boot: bootFirmware, Root: "/dev/vda1", Seed: seedISO}, spec)
+	rel()
+	_ = os.MkdirAll(d.deviceDir("c1"), 0o750)
+	if err := d.save(st); err != nil {
+		t.Fatal(err)
+	}
+	secret := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(secret, []byte("TOP-SECRET-HOST-FILE"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	hdr := filepath.Join(t.TempDir(), "hdr.qcow2")
+	if out, err := exec.Command(qi, "create", "-q", "-f", "qcow2", "-b", secret, "-F", "raw", hdr, "1M").CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	guest, _ := os.ReadFile(hdr)
+	disk := make([]byte, 1<<20)
+	copy(disk, guest)
+	bdir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bdir, diskName), disk, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	staging := t.TempDir()
+	out, err := d.CaptureImage(context.Background(), spec, driver.ImageCapture{ID: "i", Staging: staging, Backup: &driver.Backup{ID: "b", Dir: bdir}}, func(string) {})
+	if err != nil {
+		t.Fatal(err)
+	}
+	back := filepath.Join(t.TempDir(), "back.raw")
+	if o, err := exec.Command(qi, "convert", "-f", "qcow2", "-O", "raw", out.Path, back).CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, o)
+	}
+	got, _ := os.ReadFile(back)
+	if !bytes.Equal(got, disk) {
+		t.Fatal("the captured image is not the guest's raw bytes")
+	}
+	if bytes.Contains(got, []byte("TOP-SECRET")) {
+		t.Fatal("host file leaked into the capture")
+	}
+	if i, err := qimg.Check(context.Background(), out.Path, "qcow2"); err != nil || !i.Standalone() {
+		t.Fatalf("captured image not standalone: %v", err)
 	}
 }

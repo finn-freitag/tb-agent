@@ -1,6 +1,7 @@
 package dockerqemu
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -233,7 +234,7 @@ func TestLifecycle(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	img := filepath.Join(dir, "src.qcow2")
-	os.WriteFile(img, []byte("QFI\xfbdisk") /* qcow2 magic */, 0o600)
+	writeQcow2(t, img, "")
 	lic := &fakeLicenses{}
 	d := New(driver.Env{DataDir: dir, Images: fakeImages{img}, Licenses: lic}, Config{KVMDevice: img})
 	d.docker = dockerapi.NewWithHTTPClient(srv.URL, srv.Client())
@@ -286,7 +287,8 @@ func TestLifecycle(t *testing.T) {
 	if !strings.Contains(string(seeded), "secret-secret-secret") {
 		t.Error("seed missing password")
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "devices", "d2", "boot.qcow2")); string(b) != "QFI\xfbdisk" {
+	srcImg, _ := os.ReadFile(img)
+	if b, _ := os.ReadFile(filepath.Join(dir, "devices", "d2", "boot.qcow2")); !bytes.Equal(b, srcImg) {
 		t.Error("boot disk not copied")
 	}
 	list, err := d.List(ctx)

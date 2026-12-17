@@ -6,9 +6,11 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/fsutil"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
 // SeedBuilder writes a NoCloud seed ISO to path (overridable in tests).
@@ -31,7 +33,30 @@ func resizeDisk(ctx context.Context, path string, sizeGB int64) {
 	if sizeGB <= 0 || !have("qemu-img") {
 		return
 	}
-	_ = exec.CommandContext(ctx, "qemu-img", "resize", "-q", path, fmt.Sprintf("%dG", sizeGB)).Run()
+	_ = qimg.Resize(ctx, bootFormat(path), path, sizeGB)
+}
+
+// bootFormat is the image format of a boot disk, by its extension (which
+// is how the container picks it as well): only ".qcow2" is qcow2, anything
+// else is raw. Never probe a guest-writable disk for its format: the guest
+// could write a qcow2 header into a raw disk.
+func bootFormat(path string) string {
+	if strings.HasSuffix(path, ".qcow2") {
+		return "qcow2"
+	}
+	return "raw"
+}
+
+// checkBootDisk refuses a qcow2 boot disk from outside (artifact, download)
+// that refers to other files.
+func checkBootDisk(ctx context.Context, path string) error {
+	if path == "" || bootFormat(path) != "qcow2" {
+		return nil
+	}
+	if _, err := qimg.Check(ctx, path, "qcow2"); err != nil {
+		return fmt.Errorf("docker-qemu: boot disk %s: %w", filepath.Base(path), err)
+	}
+	return nil
 }
 
 // dirUsage returns the allocated bytes of all files below dir (sparse aware).

@@ -16,6 +16,7 @@ import (
 
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/fsutil"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
 // isQcow2 reports whether the file starts with the qcow2 magic.
@@ -38,6 +39,11 @@ func (d *Driver) copyDisk(ctx context.Context, src, dst string, progress func(st
 		progress("Copying disk")
 		_, err := fsutil.CopyFile(src, dst)
 		return err
+	}
+	// The image comes from outside: refuse qcow2 files that name a backing
+	// or data file (qemu-img would read that host path into the new disk).
+	if _, err := qimg.Check(ctx, src, "qcow2"); err != nil {
+		return fmt.Errorf("microvm: image %s: %w", filepath.Base(src), err)
 	}
 	fi, err := os.Stat(src)
 	if err != nil {

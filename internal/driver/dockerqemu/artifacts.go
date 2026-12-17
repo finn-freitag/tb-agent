@@ -2,11 +2,9 @@ package dockerqemu
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -18,6 +16,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/driver/dirbackup"
 	"github.com/finn-freitag/tb-agent/internal/driver/sysprep"
 	"github.com/finn-freitag/tb-agent/internal/fsutil"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
 var (
@@ -72,7 +71,8 @@ func bootFile(dir string) string {
 	return ""
 }
 
-// virtualSize asks qemu-img for a disk's virtual size.
+// virtualSize asks qemu-img for a disk's virtual size (as the format its
+// extension says it has).
 func virtualSize(ctx context.Context, p string) (int64, error) {
 	if !have("qemu-img") {
 		fi, err := os.Stat(p)
@@ -81,14 +81,8 @@ func virtualSize(ctx context.Context, p string) (int64, error) {
 		}
 		return fi.Size(), nil
 	}
-	out, err := exec.CommandContext(ctx, "qemu-img", "info", "--output=json", p).Output()
-	if err != nil {
-		return 0, err
-	}
-	var info struct {
-		VirtualSize int64 `json:"virtual-size"`
-	}
-	return info.VirtualSize, json.Unmarshal(out, &info)
+	size, err := qimg.VirtualSize(ctx, p, bootFormat(p))
+	return int64(size), err
 }
 
 // ImportBackup implements driver.ArtifactBackuper. A new device gets its
@@ -96,6 +90,9 @@ func virtualSize(ctx context.Context, p string) (int64, error) {
 // image download, no seed, no Windows installation.
 func (d *Driver) ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir string, info *agentv1.ArtifactInfo, progress func(string)) error {
 	b := driver.Backup{ID: "artifact", Dir: dir}
+	if err := checkBootDisk(ctx, bootFile(filepath.Join(dir, "files"))); err != nil {
+		return err
+	}
 	cname := driver.DomainName(spec.DeviceId)
 	if _, err := d.docker.InspectContainer(ctx, cname); err == nil {
 		return dirbackup.Restore(ctx, d.docker, cname, d.deviceDir(spec.DeviceId), b, progress)
@@ -210,8 +207,8 @@ func (d *Driver) Resize(ctx context.Context, spec *agentv1.DeviceSpec, req drive
 			if !have("qemu-img") {
 				return errors.New("docker-qemu: growing a disk needs qemu-img on the node")
 			}
-			if out, err := exec.CommandContext(ctx, "qemu-img", "resize", "-q", boot, fmt.Sprintf("%dG", spec.GetResources().GetStorageGb())).CombinedOutput(); err != nil {
-				return fmt.Errorf("docker-qemu: grow disk: %v: %s", err, strings.TrimSpace(string(out)))
+			if err := qimg.Resize(ctx, bootFormat(boot), boot, spec.GetResources().GetStorageGb()); err != nil {
+				return fmt.Errorf("docker-qemu: grow disk: %w", err)
 			}
 		}
 	}
@@ -266,8 +263,14 @@ func (d *Driver) CaptureImage(ctx context.Context, spec *agentv1.DeviceSpec, c d
 	}
 	img := filepath.Join(c.Staging, "image.qcow2")
 	progress("Converting disk")
-	if out, err := exec.CommandContext(ctx, "qemu-img", "convert", "-O", "qcow2", boot, img).CombinedOutput(); err != nil {
-		return nil, fmt.Errorf("docker-qemu: convert disk: %v: %s", err, strings.TrimSpace(string(out)))
+	// The source format comes from the file name, never from probing the
+	// guest-controlled content (a raw disk may hold a qcow2 header that
+	// names a host file).
+	if err := checkBootDisk(ctx, boot); err != nil {
+		return nil, err
+	}
+	if err := qimg.Convert(ctx, bootFormat(boot), "qcow2", boot, img); err != nil {
+		return nil, fmt.Errorf("docker-qemu: convert disk: %w", err)
 	}
 	size, _ := virtualSize(ctx, img)
 	out := &driver.CapturedImage{Path: img, Format: "qcow2", MinStorageGB: (size + 1<<30 - 1) >> 30}

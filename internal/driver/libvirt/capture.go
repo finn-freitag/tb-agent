@@ -22,12 +22,12 @@ func (d *Driver) ImageCaptureSupported() bool { return true }
 // qcow2 and, if asked, generalized offline with virt-sysprep (libguestfs)
 // when it is installed on the node.
 func (d *Driver) CaptureImage(ctx context.Context, spec *agentv1.DeviceSpec, c driver.ImageCapture, progress func(string)) (*driver.CapturedImage, error) {
-	lv, err := d.conn()
-	if err != nil {
-		return nil, err
-	}
 	src := c.Backup
 	if src == nil {
+		lv, err := d.conn()
+		if err != nil {
+			return nil, err
+		}
 		// Copy the current disk + firmware metadata (pausing a running VM
 		// only while its overlay is copied).
 		tmp := filepath.Join(c.Staging, "copy")
@@ -46,9 +46,15 @@ func (d *Driver) CaptureImage(ctx context.Context, spec *agentv1.DeviceSpec, c d
 	}
 	img := filepath.Join(c.Staging, "image.qcow2")
 	if meta.BasePath != "" {
+		lv, err := d.conn()
+		if err != nil {
+			return nil, err
+		}
 		if err := d.flatten(ctx, lv, spec.DeviceId, filepath.Join(src.Dir, backupDisk), meta, img, progress); err != nil {
 			return nil, err
 		}
+	} else if err := checkDisk(ctx, filepath.Join(src.Dir, backupDisk), meta); err != nil {
+		return nil, err
 	} else if err := linkOrCopy(filepath.Join(src.Dir, backupDisk), img); err != nil {
 		return nil, err
 	}

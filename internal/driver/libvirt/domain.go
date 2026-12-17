@@ -24,9 +24,12 @@ type domainParams struct {
 	MaxVCPUs    int32
 	GlobalQuota int64 // µs per 100ms period, 0 = no cap
 	// CPUCap is the requested cpu_cap_percent (kept in the metadata).
-	CPUCap                   int32
-	Machine, CPUMode         string
-	DiskPath, ISOPath        string
+	CPUCap            int32
+	Machine, CPUMode  string
+	DiskPath, ISOPath string
+	// BasePath/BaseFormat: the one backing file of the disk (an overlay on
+	// the template image); empty for a self-contained disk.
+	BasePath, BaseFormat     string
 	DiskBus, NetModel, Video string
 	Network, Bridge          string
 	IsolatePorts             bool
@@ -193,6 +196,15 @@ var domainTmpl = template.Must(template.New("domain").Funcs(template.FuncMap{"x"
     <disk type='file' device='disk'>
       <driver name='qemu' type='qcow2' discard='unmap'/>
       <source file='{{x .DiskPath}}'/>
+{{- if .BasePath}}
+      <backingStore type='file'>
+        <format type='{{x .BaseFormat}}'/>
+        <source file='{{x .BasePath}}'/>
+        <backingStore/>
+      </backingStore>
+{{- else}}
+      <backingStore/>
+{{- end}}
       <target dev='{{if eq .Bus "virtio"}}vda{{else}}sda{{end}}' bus='{{x .Bus}}'/>
     </disk>
 {{- if .ISOPath}}

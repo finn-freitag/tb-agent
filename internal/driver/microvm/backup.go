@@ -8,9 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"strings"
 	"time"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
@@ -18,6 +16,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/driver/sysprep"
 	"github.com/finn-freitag/tb-agent/internal/fsutil"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
 // A microvm backup is the device's raw disk, its seed and meta.json
@@ -297,8 +296,10 @@ func (d *Driver) CaptureImage(ctx context.Context, spec *agentv1.DeviceSpec, c d
 		}
 	} else {
 		progress("Converting disk")
-		if outb, err := exec.CommandContext(ctx, "qemu-img", "convert", "-O", "qcow2", copyPath, img).CombinedOutput(); err != nil {
-			return nil, fmt.Errorf("microvm: convert disk: %v: %s", err, strings.TrimSpace(string(outb)))
+		// The guest owns the disk: it may contain a qcow2 header naming any
+		// host file, so the source format is always given.
+		if err := qimg.Convert(ctx, "raw", "qcow2", copyPath, img); err != nil {
+			return nil, fmt.Errorf("microvm: convert disk: %w", err)
 		}
 	}
 	out.Path, out.Format = img, format
