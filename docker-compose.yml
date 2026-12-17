@@ -29,7 +29,8 @@ services:
     # devices:
     #   - /dev/kvm    # only needed if a driver runs QEMU inside this container
     #   - /dev/dri    # GPU sharing: lets the agent find the render node
-    # privileged: true  # usb-phone driver
+    # privileged: true  # usb-phone driver; microvm driver (TAP devices, nftables, cgroups; also /dev/kvm,
+    #                   # and the firecracker / cloud-hypervisor binaries in the image or mounted)
 
 volumes:
   tb-agent-data:

@@ -9,6 +9,7 @@ One agent runs per host (a homelab server, a spare PC, a Mac mini, a Pi with pho
 | `libvirt` | KVM VMs via the host's libvirt (Linux, Windows) | Linux | implemented, tested against real libvirt |
 | `docker-qemu` | one container per VM (QEMU in Docker, e.g. dockur/windows) | Linux + Docker | tested (Linux + Windows guests) |
 | `lxc` | Linux system containers via Incus | Linux + Incus | tested with Incus 6.0 |
+| `microvm` | Linux microVMs on Firecracker or Cloud Hypervisor (fast throwaway shells) | Linux x86_64 + KVM, root | tested (see `docs/drivers/microvm.md`) |
 | `android` | redroid / Cuttlefish | Linux | redroid tested; Cuttlefish unit tested |
 | `orchard` | macOS VMs via Orchard/Tart (2 per Mac) | macOS | see `internal/driver/orchard` |
 | `usb-phone` | physical phones over USB | Linux/macOS | see `internal/driver/usbphone` |
@@ -142,6 +143,7 @@ The dashboard lists the backups each device should have (`DeviceSpec.backups`); 
 | docker-qemu | copy of the device directory (disk image, dockur storage) | container paused |
 | android (redroid) | copy of the device's `/data` directory | container paused |
 | lxc | Incus snapshot `tb-backup-<id>` in the instance's storage pool | instance frozen |
+| microvm | copy of the raw disk (+ seed, `meta.json`); also exportable as artifact, image capture, offline resize (see `docs/drivers/microvm.md`) | VM paused through the VMM API |
 
 Copies keep sparse files sparse and are reflinked on btrfs/xfs. A restore powers the device off, puts the backup in place and starts the device again (if its power is on); if the password was reset after the backup, the current password is applied again. The browser, orchard and usb-phone drivers don't support backups.
 

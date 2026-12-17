@@ -16,8 +16,11 @@ FROM debian:trixie-slim
 # adb/fastboot/usbutils: android + usb-phone drivers; qemu-utils: image
 # inspection, conversion and resizing. For generalized image captures add
 # libguestfs-tools (virt-sysprep, large; needs /dev/kvm in the container).
+# e2fsprogs (debugfs), iproute2, nftables, iptables: microvm driver (also needs
+# privileged: true, see docker-compose.yml).
 RUN apt-get update \
  && apt-get install -y --no-install-recommends ca-certificates qemu-utils adb fastboot usbutils tar xz-utils \
+    e2fsprogs iproute2 nftables iptables \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/tb-agent /usr/local/bin/tb-agent
 VOLUME /var/lib/tb-agent
