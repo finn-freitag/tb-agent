@@ -278,4 +278,3 @@ func pveBool(b bool) string {
 func encodeSSHKeys(keys []string) string {
 	return strings.ReplaceAll(url.QueryEscape(strings.Join(keys, "\n")), "+", "%20")
 }
-
