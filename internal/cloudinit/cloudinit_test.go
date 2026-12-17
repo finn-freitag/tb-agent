@@ -105,3 +105,34 @@ func TestLinuxFileTransfer(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedNetworkConfig(t *testing.T) {
+	s, err := ForProfile("cloud-init", Params{InstanceID: "id1", Hostname: "box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.Files()["network-config"]; ok {
+		t.Fatal("network-config without one set")
+	}
+	s.NetworkConfig = []byte("version: 2\n")
+	if got := string(s.Files()["network-config"]); got != "version: 2\n" {
+		t.Fatalf("files: %q", got)
+	}
+	iso, err := s.ISO()
+	if err != nil {
+		t.Fatal(err)
+	}
+	img, err := iso9660.OpenImage(bytes.NewReader(iso))
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, _ := img.RootDir()
+	kids, _ := root.GetChildren()
+	names := map[string]bool{}
+	for _, k := range kids {
+		names[strings.ToLower(k.Name())] = true
+	}
+	if !names["network-config"] || !names["meta-data"] || !names["user-data"] {
+		t.Fatalf("iso files: %v", names)
+	}
+}

@@ -54,6 +54,18 @@ func (p Params) WithTemplate(params map[string]string) Params {
 type Seed struct {
 	MetaData []byte
 	UserData []byte
+	// NetworkConfig is an optional cloud-init network-config (version 2),
+	// for hosts without DHCP (microvm: static addresses).
+	NetworkConfig []byte
+}
+
+// Files returns the seed's NoCloud files by name.
+func (s Seed) Files() map[string][]byte {
+	f := map[string][]byte{"meta-data": s.MetaData, "user-data": s.UserData}
+	if len(s.NetworkConfig) > 0 {
+		f["network-config"] = s.NetworkConfig
+	}
+	return f
 }
 
 // ForProfile builds the seed for a guest profile ("cloud-init" or "cloudbase-init").
@@ -232,6 +244,11 @@ func (s Seed) ISO() ([]byte, error) {
 	}
 	if err := w.AddFile(bytes.NewReader(s.UserData), "user-data"); err != nil {
 		return nil, err
+	}
+	if len(s.NetworkConfig) > 0 {
+		if err := w.AddFile(bytes.NewReader(s.NetworkConfig), "network-config"); err != nil {
+			return nil, err
+		}
 	}
 	var out bytes.Buffer
 	if err := w.WriteTo(&out, "cidata"); err != nil {
