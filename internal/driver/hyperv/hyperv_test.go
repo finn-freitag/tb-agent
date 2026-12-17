@@ -2,9 +2,11 @@ package hyperv
 
 import (
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -199,7 +201,38 @@ func setup(t *testing.T, image []byte, mod func(*Config)) *harness {
 	return h
 }
 
-var qcow2 = append([]byte("QFI\xfb\x00\x00\x00\x03"), make([]byte, 64)...)
+// qcowImage is a minimal self-contained qcow2 header, or one naming backing
+// as its backing file.
+// Real qemu-img output is used when installed (the check cross-validates).
+func qcowImage(t *testing.T, backing string) []byte {
+	t.Helper()
+	if qi, err := exec.LookPath("qemu-img"); err == nil {
+		p := filepath.Join(t.TempDir(), "i.qcow2")
+		args := []string{"create", "-q", "-f", "qcow2"}
+		if backing != "" {
+			args = append(args, "-b", backing, "-F", "raw")
+		}
+		if out, err := exec.Command(qi, append(args, p, "1M")...).CombinedOutput(); err != nil {
+			t.Fatalf("qemu-img: %v: %s", err, out)
+		}
+		b, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	b := make([]byte, 4096)
+	copy(b, "QFI\xfb")
+	binary.BigEndian.PutUint32(b[4:], 3)
+	if backing != "" {
+		binary.BigEndian.PutUint64(b[8:], 512)
+		binary.BigEndian.PutUint32(b[16:], uint32(len(backing)))
+		copy(b[512:], backing)
+	}
+	binary.BigEndian.PutUint64(b[24:], 1<<20)
+	binary.BigEndian.PutUint32(b[100:], 104)
+	return b
+}
 
 func linuxSpec(id string) *agentv1.DeviceSpec {
 	return &agentv1.DeviceSpec{
@@ -241,7 +274,7 @@ func TestScriptsAreStaticAndShort(t *testing.T) {
 }
 
 func TestEnsureCreatesLinuxVM(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	spec := linuxSpec("abc123")
 	if err := h.d.Ensure(context.Background(), spec, nop); err != nil {
 		t.Fatal(err)
@@ -349,7 +382,7 @@ func TestWindowsUsesVHDXAndTPM(t *testing.T) {
 }
 
 func TestUntrustedValuesNeverReachScripts(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	spec := linuxSpec("inj")
 	evil := `'; Remove-Item C:\ -Recurse; '`
 	spec.Hostname = evil
@@ -376,7 +409,7 @@ func TestUntrustedValuesNeverReachScripts(t *testing.T) {
 }
 
 func TestNetworkPolicy(t *testing.T) {
-	h := setup(t, qcow2, func(c *Config) { c.AllowPrivate = []string{"192.168.1.53/32"} })
+	h := setup(t, qcowImage(t, ""), func(c *Config) { c.AllowPrivate = []string{"192.168.1.53/32"} })
 	rules := func(policy string) []aclRule {
 		s := linuxSpec("p-" + policy)
 		s.NetworkPolicy = policy
@@ -436,7 +469,7 @@ func TestNetworkPolicy(t *testing.T) {
 }
 
 func TestHalfCreatedAndForeignVMs(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	h.ps.vms["tb-half"] = &vmInfo{Name: "tb-half", Notes: encodeNotes(notesMeta{Device: "half"}), State: "Off"}
 	if err := h.d.Ensure(context.Background(), linuxSpec("half"), nop); err != nil {
 		t.Fatal(err)
@@ -458,7 +491,7 @@ func TestHalfCreatedAndForeignVMs(t *testing.T) {
 }
 
 func TestCreateFailureCleansUp(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	h.ps.fail["acl"] = errors.New("acl boom")
 	err := h.d.Ensure(context.Background(), linuxSpec("f1"), nop)
 	if err == nil || !strings.Contains(err.Error(), "acl boom") {
@@ -470,7 +503,7 @@ func TestCreateFailureCleansUp(t *testing.T) {
 }
 
 func TestPowerAndShutdownFallback(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	spec := linuxSpec("pw")
 	if err := h.d.Ensure(context.Background(), spec, nop); err != nil {
 		t.Fatal(err)
@@ -519,7 +552,7 @@ func (s *stopFails) Run(ctx context.Context, script string, args any) ([]byte, e
 }
 
 func TestListStatusDestroy(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	if err := h.d.Ensure(context.Background(), linuxSpec("one"), nop); err != nil {
 		t.Fatal(err)
 	}
@@ -565,7 +598,7 @@ func TestListStatusDestroy(t *testing.T) {
 }
 
 func TestCapabilities(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	c := h.d.Capabilities(context.Background())
 	if !c.Healthy || c.Name != "hyperv" || !c.Backups || !c.BackupArtifacts || !c.ImageCapture || c.Resize == nil {
 		t.Errorf("caps: %+v", c)
@@ -580,7 +613,7 @@ func TestCapabilities(t *testing.T) {
 }
 
 func TestNATSwitch(t *testing.T) {
-	h := setup(t, qcow2, func(c *Config) { c.Switch, c.NATSubnet = "tossbox", "192.168.252.7/24" })
+	h := setup(t, qcowImage(t, ""), func(c *Config) { c.Switch, c.NATSubnet = "tossbox", "192.168.252.7/24" })
 	if err := h.d.Ensure(context.Background(), linuxSpec("n1"), nop); err != nil {
 		t.Fatal(err)
 	}

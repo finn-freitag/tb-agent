@@ -13,7 +13,7 @@ import (
 )
 
 func TestBackupRestoreExportImport(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	ctx := context.Background()
 	spec := linuxSpec("bk")
 	if err := h.d.Ensure(ctx, spec, nop); err != nil {
@@ -91,7 +91,7 @@ func TestBackupRestoreExportImport(t *testing.T) {
 }
 
 func TestImageCapture(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	ctx := context.Background()
 	spec := windowsSpec("cap")
 	spec.Template.Image.Url = "local:x.qcow2"
@@ -124,7 +124,7 @@ func TestImageCapture(t *testing.T) {
 }
 
 func TestResize(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	ctx := context.Background()
 	spec := linuxSpec("rs")
 	spec.Power = agentv1.PowerState_POWER_STATE_STOPPED

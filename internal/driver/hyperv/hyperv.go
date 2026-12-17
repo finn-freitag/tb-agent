@@ -44,6 +44,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/hostinfo"
+	"github.com/finn-freitag/tb-agent/internal/qimg"
 	"github.com/finn-freitag/tb-agent/internal/winsec"
 )
 
@@ -679,6 +680,13 @@ func (d *Driver) ensureBase(ctx context.Context, img *agentv1.ImageSpec, local s
 			return "", err
 		}
 	} else {
+		if format == "qcow2" {
+			// qemu-img would follow a backing or external data file as
+			// the agent's user and bake its contents into the VHDX.
+			if _, err := qimg.Check(ctx, local, "qcow2"); err != nil {
+				return "", fmt.Errorf("hyperv: base image: %w", err)
+			}
+		}
 		report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Converting image to VHDX")
 		if _, err := d.exec(ctx, d.cfg.QemuImg, "convert", "-f", format, "-O", "vhdx", "-o", "subformat=dynamic", local, tmp); err != nil {
 			return "", fmt.Errorf("hyperv: convert image (is qemu-img installed? see docs/drivers/hyperv.md): %w", err)

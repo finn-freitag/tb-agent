@@ -22,7 +22,7 @@ func outboundAllows(rs []aclRule) []aclRule {
 
 // The DHCP exception must not be a channel to arbitrary hosts.
 func TestOfflineDHCPRestricted(t *testing.T) {
-	h := setup(t, qcow2, func(c *Config) { c.NATSubnet = "192.168.252.0/24" })
+	h := setup(t, qcowImage(t, ""), func(c *Config) { c.NATSubnet = "192.168.252.0/24" })
 	allows := outboundAllows(h.d.aclRules(driver.PolicyOffline))
 	if len(allows) != 2 {
 		t.Fatalf("offline outbound allows: %+v", allows)
@@ -39,7 +39,7 @@ func TestOfflineDHCPRestricted(t *testing.T) {
 		t.Errorf("DHCP destinations: %v", dests)
 	}
 	// Without a managed switch only the broadcast address is allowed.
-	h = setup(t, qcow2, nil)
+	h = setup(t, qcowImage(t, ""), nil)
 	if a := outboundAllows(h.d.aclRules(driver.PolicyOffline)); len(a) != 1 || a[0].RemoteIP != "255.255.255.255/32" {
 		t.Errorf("default switch DHCP: %+v", a)
 	}
@@ -47,7 +47,7 @@ func TestOfflineDHCPRestricted(t *testing.T) {
 
 func TestInternetPolicyIPv6(t *testing.T) {
 	denies := func(c Config) []string {
-		h := setup(t, qcow2, func(x *Config) { *x = c; x.Path = t.TempDir() })
+		h := setup(t, qcowImage(t, ""), func(x *Config) { *x = c; x.Path = t.TempDir() })
 		var out []string
 		for _, r := range h.d.aclRules(driver.PolicyInternet) {
 			if r.Action == "Deny" && r.RemoteIP != "" {
@@ -105,7 +105,7 @@ func TestBackupCheckpointUnique(t *testing.T) {
 }
 
 func TestFirmwareParams(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	s := windowsSpec("fw")
 	for _, c := range []struct {
 		params map[string]string
@@ -134,7 +134,7 @@ func TestFirmwareParams(t *testing.T) {
 }
 
 func TestSeedISOOwnerOnly(t *testing.T) {
-	h := setup(t, qcow2, nil)
+	h := setup(t, qcowImage(t, ""), nil)
 	if err := h.d.Ensure(context.Background(), linuxSpec("seed"), nop); err != nil {
 		t.Fatal(err)
 	}
@@ -144,5 +144,17 @@ func TestSeedISOOwnerOnly(t *testing.T) {
 	}
 	if fi.Mode().Perm()&0o077 != 0 {
 		t.Errorf("seed ISO (contains the password) mode %v", fi.Mode().Perm())
+	}
+}
+
+// A qcow2 base image that names a backing file must not reach qemu-img.
+func TestEnsureBaseRefusesBackingFile(t *testing.T) {
+	h := setup(t, qcowImage(t, "/etc/hostname"), nil)
+	err := h.d.Ensure(context.Background(), linuxSpec("evil1"), nop)
+	if err == nil || !strings.Contains(err.Error(), "backing file") {
+		t.Fatalf("image with a backing file accepted: %v", err)
+	}
+	if len(h.qemuArgs) != 0 {
+		t.Fatalf("qemu-img ran: %v", h.qemuArgs)
 	}
 }
