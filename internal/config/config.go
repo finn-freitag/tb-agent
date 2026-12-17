@@ -104,7 +104,7 @@ func (c *Config) normalize() error {
 		c.Dashboard.Endpoint = net.JoinHostPort(c.Dashboard.Endpoint, "7443")
 	}
 	if c.DataDir == "" {
-		c.DataDir = "/var/lib/tb-agent"
+		c.DataDir = DefaultDataDir()
 	}
 	if c.ListenAddress == "" {
 		c.ListenAddress = "0.0.0.0"

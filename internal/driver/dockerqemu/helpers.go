@@ -6,9 +6,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"syscall"
 
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
+	"github.com/finn-freitag/tb-agent/internal/fsutil"
 )
 
 // SeedBuilder writes a NoCloud seed ISO to path (overridable in tests).
@@ -45,11 +45,7 @@ func dirUsage(dir string) int64 {
 		if err != nil {
 			return nil
 		}
-		if st, ok := info.Sys().(*syscall.Stat_t); ok {
-			total += int64(st.Blocks) * 512
-		} else {
-			total += info.Size()
-		}
+		total += fsutil.Allocated(info)
 		return nil
 	})
 	return total

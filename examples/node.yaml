@@ -65,6 +65,23 @@ drivers:
   # Disposable browsers (Firefox/Chromium in containers, needs the Docker socket).
   # browser: {}
 
+  # VMs on a Proxmox VE node/cluster through its REST API (see docs/drivers/proxmox.md).
+  # proxmox:
+  #   api_url: https://pve1.lan:8006
+  #   token_id: tossbox@pve!agent
+  #   token_secret_file: /etc/tb-agent/pve-token
+  #   tls_fingerprint: "AA:BB:CC:..."
+  #   nodes: [pve1]
+  #   storage: local-lvm
+  #   image_storage: local
+  #   bridge: vmbr0
+
+  # Hyper-V VMs on this Windows host (see docs/drivers/hyperv.md; needs qemu-img in PATH).
+  # hyperv:
+  #   switch: Default Switch
+  #   # nat_subnet: 192.168.252.0/24   # create an internal NAT switch (needs your own DHCP)
+  #   # windows: {secure_boot: true, tpm: true}
+
   # Other drivers (see README):
   # docker-qemu: {}
   # lxc: {}

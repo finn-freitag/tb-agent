@@ -11,6 +11,8 @@ One agent runs per host (a homelab server, a spare PC, a Mac mini, a Pi with pho
 | `lxc` | Linux system containers via Incus | Linux + Incus | tested with Incus 6.0 |
 | `incus-vm` | Linux VMs via Incus (type virtual-machine) | Linux + Incus | tested with Incus 6.0 |
 | `android` | redroid / Cuttlefish / Android Emulator (Google Play images) | Linux (emulator: x86_64 + KVM, macOS) | redroid tested; Cuttlefish and emulator unit tested |
+| `proxmox` | QEMU VMs on Proxmox VE via its REST API (Linux, Windows) | any (API client) | unit tested with a fake API, untested on real PVE |
+| `hyperv` | Gen 2 Hyper-V VMs through PowerShell (Linux, Windows) | Windows | unit tested with a fake runner, untested on real Hyper-V |
 | `orchard` | macOS VMs via Orchard/Tart (2 per Mac) | macOS | see `internal/driver/orchard` |
 | `usb-phone` | physical phones over USB | Linux/macOS | see `internal/driver/usbphone` |
 
@@ -160,6 +162,8 @@ Artifacts are blobs the dashboard keeps off the node. The agent moves them with 
 | `backup_artifacts` (export, restore from artifact, also into new devices) | yes: disk flattened onto its base image inside the storage pool, NVRAM, TPM state, metadata | yes: the device directory | yes: Incus instance backup of the snapshot | no (redroid's `/data` needs uids/symlinks the artifact format can't carry) |
 | `image_capture` | yes: flattened qcow2, generalized with `virt-sysprep` when installed | Linux: boot disk as qcow2 (needs `qemu-img`), `virt-sysprep` when installed; not Windows | yes: Incus image (unified tarball, format `tar`); not generalized | no |
 | `resize` | CPU/RAM offline; live with `live_resize: true`; disk offline and live | CPU/RAM/disk offline (container recreated) | CPU/RAM/disk live | none |
+
+**proxmox** offers local backups (vzdump), CPU/RAM offline and disk live resize, but no backup artifacts or image capture (the PVE API can't download or upload archives and disks). **hyperv** offers all three: backups and image captures are standalone VHDX files (UEFI variables and vTPM state are not part of them), CPU/RAM offline, disk live. See `docs/drivers/proxmox.md` and `docs/drivers/hyperv.md`.
 
 **Restore into a device that doesn't exist yet** (after deletion, or moving devices between nodes): the agent downloads and checks the artifact (kind, driver, backend, arch, `min_storage_gb`, space) before touching anything, then the driver creates the device from it without template image or guest provisioning, applies resources (disk grown to `storage_gb`), network policy, GPU, services and power from the spec. On failure the partial device is removed and the device stays FAILED with `restore_error`; it never falls back to a fresh template install. The backup's password counts only when the artifact comes from the same device id; otherwise the spec password is applied once the device is ready (drivers with password reset).
 

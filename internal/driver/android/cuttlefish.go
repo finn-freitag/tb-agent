@@ -12,10 +12,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/finn-freitag/tb-agent/internal/driver"
+	"github.com/finn-freitag/tb-agent/internal/fsutil"
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 )
 
@@ -307,11 +307,7 @@ func dirUsage(dir string) int64 {
 			return nil
 		}
 		if info, err := de.Info(); err == nil {
-			if st, ok := info.Sys().(*syscall.Stat_t); ok {
-				total += int64(st.Blocks) * 512
-			} else {
-				total += info.Size()
-			}
+			total += fsutil.Allocated(info)
 		}
 		return nil
 	})
