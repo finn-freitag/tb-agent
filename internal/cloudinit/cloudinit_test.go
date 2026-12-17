@@ -215,3 +215,29 @@ func TestOpenBSDSeed(t *testing.T) {
 		}
 	}
 }
+
+func TestSeedNetworkConfig(t *testing.T) {
+	s, err := ForProfile("cloud-init", Params{InstanceID: "id1", Hostname: "box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := s.FileMap()["network-config"]; ok {
+		t.Fatal("network-config without one set")
+	}
+	s.NetworkConfig = []byte("version: 2\n")
+	if got := string(s.FileMap()["network-config"]); got != "version: 2\n" {
+		t.Fatalf("files: %q", got)
+	}
+	iso, err := s.ISO()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, files := isoFiles(t, iso)
+	names := map[string]bool{}
+	for n := range files {
+		names[strings.ToLower(n)] = true
+	}
+	if !names["network-config"] || !names["meta-data"] || !names["user-data"] {
+		t.Fatalf("iso files: %v", names)
+	}
+}

@@ -65,6 +65,18 @@ type Seed struct {
 	Label string
 	// Files replace meta-data/user-data when set (openbsd profile).
 	Files []File
+	// NetworkConfig is an optional cloud-init network-config (version 2),
+	// for hosts without DHCP (microvm: static addresses).
+	NetworkConfig []byte
+}
+
+// FileMap returns the NoCloud seed's files by name.
+func (s Seed) FileMap() map[string][]byte {
+	f := map[string][]byte{"meta-data": s.MetaData, "user-data": s.UserData}
+	if len(s.NetworkConfig) > 0 {
+		f["network-config"] = s.NetworkConfig
+	}
+	return f
 }
 
 // File is one file in the root directory of a seed ISO.
@@ -363,6 +375,11 @@ func (s Seed) ISO() ([]byte, error) {
 	}
 	for _, f := range files {
 		if err := w.AddFile(bytes.NewReader(f.Content), f.Name); err != nil {
+			return nil, err
+		}
+	}
+	if len(s.NetworkConfig) > 0 {
+		if err := w.AddFile(bytes.NewReader(s.NetworkConfig), "network-config"); err != nil {
 			return nil, err
 		}
 	}

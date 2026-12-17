@@ -13,6 +13,7 @@ One agent runs per host (a homelab server, a spare PC, a Mac mini, a Pi with pho
 | `android` | redroid / Cuttlefish / Android Emulator (Google Play images) | Linux (emulator: x86_64 + KVM, macOS) | redroid tested; Cuttlefish and emulator unit tested |
 | `proxmox` | QEMU VMs on Proxmox VE via its REST API (Linux, Windows) | any (API client) | unit tested with a fake API, untested on real PVE |
 | `hyperv` | Gen 2 Hyper-V VMs through PowerShell (Linux, Windows) | Windows | unit tested with a fake runner, untested on real Hyper-V |
+| `microvm` | Linux microVMs on Firecracker or Cloud Hypervisor (fast throwaway shells) | Linux x86_64 + KVM, root | tested (see `docs/drivers/microvm.md`) |
 | `orchard` | macOS VMs via Orchard/Tart (2 per Mac) | macOS | see `internal/driver/orchard` |
 | `usb-phone` | physical phones over USB | Linux/macOS | see `internal/driver/usbphone` |
 
@@ -150,6 +151,7 @@ The dashboard lists the backups each device should have (`DeviceSpec.backups`); 
 | android (redroid) | copy of the device's `/data` directory | container paused |
 | lxc, incus-vm | Incus snapshot `tb-backup-<id>` in the instance's storage pool | instance frozen |
 | android (emulator) | copy of the AVD directory (node-local) | emulator process paused |
+| microvm | copy of the raw disk (+ seed, `meta.json`); also exportable as artifact, image capture, offline resize (see `docs/drivers/microvm.md`) | VM paused through the VMM API |
 
 Copies keep sparse files sparse and are reflinked on btrfs/xfs. A restore powers the device off, puts the backup in place and starts the device again (if its power is on); if the password was reset after the backup, the current password is applied again. The browser, orchard and usb-phone drivers don't support backups.
 
