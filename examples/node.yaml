@@ -75,6 +75,12 @@ drivers:
   #   image_storage: local
   #   bridge: vmbr0
 
+  # Hyper-V VMs on this Windows host (see docs/drivers/hyperv.md; needs qemu-img in PATH).
+  # hyperv:
+  #   switch: Default Switch
+  #   # nat_subnet: 192.168.252.0/24   # create an internal NAT switch (needs your own DHCP)
+  #   # windows: {secure_boot: true, tpm: true}
+
   # Other drivers (see README):
   # docker-qemu: {}
   # lxc: {}
