@@ -219,7 +219,7 @@ func (d *Driver) copyState(ctx context.Context, lv *golibvirt.Libvirt, id, dir s
 		return nil, ctx.Err()
 	}
 	if p := ld.NVRAMPath(); p != "" {
-		if _, err := fsutil.CopyFile(p, filepath.Join(dir, backupNVRAM)); err != nil {
+		if err := copyNoFollow(p, filepath.Join(dir, backupNVRAM)); err != nil {
 			if !errors.Is(err, fs.ErrNotExist) {
 				return nil, fmt.Errorf("libvirt: copy UEFI variables %s (the agent needs access to libvirt's nvram directory): %w", p, err)
 			}
@@ -655,28 +655,6 @@ func (d *Driver) downloadVol(lv *golibvirt.Libvirt, vol golibvirt.StorageVol, ds
 	return nil
 }
 
-// copyRegularTree copies the regular files and directories below src.
-func copyRegularTree(src, dst string) error {
-	return filepath.WalkDir(src, func(p string, de fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		rel, _ := filepath.Rel(src, p)
-		target := filepath.Join(dst, rel)
-		switch {
-		case de.IsDir():
-			return os.MkdirAll(target, 0o700)
-		case de.Type().IsRegular():
-			if strings.HasSuffix(de.Name(), ".lock") {
-				return nil // swtpm's lock file
-			}
-			_, err := fsutil.CopyFile(p, target)
-			return err
-		}
-		return nil
-	})
-}
-
 func chownTree(dir string, uid, gid int) {
 	_ = filepath.WalkDir(dir, func(p string, _ fs.DirEntry, err error) error {
 		if err == nil {
@@ -684,20 +662,6 @@ func chownTree(dir string, uid, gid int) {
 		}
 		return nil
 	})
-}
-
-// replaceFile copies src over dst atomically (same directory temp file).
-func replaceFile(src, dst string) error {
-	tmp := dst + ".tb-restore"
-	if _, err := fsutil.CopyFile(src, tmp); err != nil {
-		return err
-	}
-	if fi, err := os.Stat(dst); err == nil {
-		if uid, gid, ok := fileOwner(fi); ok {
-			_ = os.Chown(tmp, uid, gid)
-		}
-	}
-	return os.Rename(tmp, dst)
 }
 
 // linkOrCopy hard links src to dst, or copies it across filesystems.
