@@ -142,6 +142,7 @@ func TestSDKInstall(t *testing.T) {
 	root := t.TempDir()
 
 	s := newSDK(root, srv.URL+"/repo", false)
+	s.allowHTTP = true
 	s.hostOS, s.hostArch = "linux", "x64"
 	if err := s.ensureEmulator(ctx, nil); err == nil || !strings.Contains(err.Error(), "accept_android_sdk_license") {
 		t.Fatalf("download without license acceptance: %v", err)
@@ -193,6 +194,7 @@ func TestSDKChecksumMismatch(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := newSDK(t.TempDir(), srv.URL, true)
+	s.allowHTTP = true
 	s.hostOS, s.hostArch = "linux", "x64"
 	if err := s.ensureEmulator(context.Background(), nil); err == nil || !strings.Contains(err.Error(), "sha1") {
 		t.Fatal(err)
@@ -218,3 +220,40 @@ func TestUnzipRejectsEscapes(t *testing.T) {
 }
 
 func xmlDecode(s string, m *sdkManifest) error { return xml.NewDecoder(strings.NewReader(s)).Decode(m) }
+
+// A chain of symlinks that are each harmless lexically but together lead out
+// of the target directory: d1/l1 -> .. (the root), l2 -> d1/l1/../.. (the
+// parent of the root), then l2/evil.txt would be written outside.
+func TestUnzipRejectsSymlinkChain(t *testing.T) {
+	dir := t.TempDir()
+	zp := filepath.Join(dir, "x.zip")
+	if err := os.WriteFile(zp, makeZip(t, []zipEntry{
+		{"d1/", "", os.ModeDir | 0o755},
+		{"d1/l1", "..", os.ModeSymlink | 0o777},
+		{"l2", "d1/l1/../..", os.ModeSymlink | 0o777},
+		{"l2/evil.txt", "pwned", 0o644},
+	}), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "sub", "out")
+	if err := unzip(zp, out); err == nil {
+		t.Fatal("symlink chain accepted")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "sub", "evil.txt")); err == nil {
+		t.Fatal("file written outside the target directory")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "evil.txt")); err == nil {
+		t.Fatal("file written outside the target directory")
+	}
+}
+
+func TestSDKRequiresHTTPSRepository(t *testing.T) {
+	hits := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { hits++ }))
+	defer srv.Close()
+	s := newSDK(t.TempDir(), srv.URL, true)
+	err := s.ensureEmulator(context.Background(), nil)
+	if err == nil || !strings.Contains(err.Error(), "not https") || hits != 0 {
+		t.Fatalf("http repository accepted (hits %d): %v", hits, err)
+	}
+}

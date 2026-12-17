@@ -34,6 +34,8 @@ drivers:
     # pool: tossbox                  # optional resource pool
     # firewall: true                 # per-VM PVE firewall for network policies
     # allow_private: [192.168.1.53/32]   # extra private destinations for "internet" devices
+    # allow_ipv6: false              # true: "internet" devices may use global IPv6 (default: IPv6 dropped)
+    # deny_nets: [2001:db8:1::/48]   # extra CIDRs "internet" devices must not reach (your LAN's global v6 prefix!)
     # cloud_init: seed-iso           # or "pve" (PVE's cloud-init drive, simple Linux templates only)
     # cpu_type: host
     # families: [linux, windows]
@@ -45,10 +47,10 @@ Safety: only VMs with the tag, a `tb-` name and a VMID in the range are ever lis
 ## Mapping
 
 - **VM:** `tb-<device>`, tag `tossbox`, VMID from the range (allocation serialized, collisions retried). The tag `tb-provisioning` is set until creation completed; half-created VMs are recreated.
-- **Image:** downloaded by the agent, or by PVE itself for plain https URLs (`POST .../storage/{storage}/download-url`, content `import`), or uploaded (`.../upload`). Cached as `import/tb-base-<hash>.<qcow2|raw>` and imported into each VM with `scsi0: <storage>:0,import-from=<volid>`.
+- **Image:** downloaded by the agent, or by PVE itself for plain https URLs (`POST .../storage/{storage}/download-url`, content `import`), or uploaded (`.../upload`). Uploads carry an exact `Content-Length` (pveproxy rejects chunked request bodies with 501). Cached as `import/tb-base-<hash>.<qcow2|raw>` (hash of image URL and sha256: a moving URL such as `.../latest/...` stays pinned to its first download, like the agent's own image cache and the libvirt driver; pin a new `sha256` or delete the volume to refresh). PVE verifies the download against the template's `sha256` when there is one; without it only TLS protects the image (the agent logs a warning). The base is imported into each VM with `scsi0: <storage>:0,import-from=<volid>`.
 - **Provisioning:** `seed-iso` (default) uploads the NoCloud seed (`internal/cloudinit`, all guest profiles, packages, scripts) as `iso/tb-<device>-cidata.iso` and attaches it. `pve` uses PVE's cloud-init drive (`ciuser`, `cipassword`, `sshkeys`, `ipconfig0=dhcp`) for plain cloud-init templates and falls back to the seed otherwise.
 - **Windows:** OVMF (`bios=ovmf`, `efidisk0` with pre-enrolled keys for Secure Boot) and `tpmstate0` v2.0 according to `secure_boot` / `tpm`; the golden image needs VirtIO drivers for `disk_bus: virtio`.
-- **Network policy:** per-VM PVE firewall (`.../firewall/options`, `.../firewall/rules`): `offline` = `policy_out DROP`, `internet` = outbound allowed except private ranges (DNS and `allow_private` excepted). MAC filter and DHCP/NDP are on.
+- **Network policy:** per-VM PVE firewall (`.../firewall/options`, `.../firewall/rules`): `offline` = `policy_out DROP`, `internet` = outbound allowed except private ranges (RFC 1918, 169.254/16, 100.64/10, fc00::/7, fe80::/10, `deny_nets`; DNS and `allow_private` excepted). MAC filter and NDP are on. The firewall's `dhcp` option is **off** because it lets the guest send UDP 67/68 to any address (a data channel even for `offline` devices); an explicit rule allows the DHCPv4 client to reach `255.255.255.255` only (discover and rebind; unicast renewals fall back to those). **IPv6:** the agent cannot know which global IPv6 prefixes are your LAN, so `internet` devices get no IPv6 beyond NDP unless `allow_ipv6: true`; if you enable it, list your LAN's global prefixes in `deny_nets`. `offline` devices have no IPv6 at all. Inbound traffic is allowed (the agent's forwarded connections); restrict who can reach the VM subnet on your network.
 - **Internal IP:** `GET .../agent/network-get-interfaces`, first global address outside loopback/link-local.
 - **Password reset:** `POST .../agent/set-user-password` through the guest agent.
 - **Resize:** vCPUs, RAM and CPU cap are changed while the VM is stopped; disks grow live (`PUT .../resize`, never shrink).

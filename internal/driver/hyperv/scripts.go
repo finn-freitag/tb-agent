@@ -126,20 +126,28 @@ foreach ($r in $A.rules) {
   if ($r.protocol) { $p.Protocol = $r.protocol; $p.Stateful = [bool]$r.stateful }
   if ($r.remoteIP) { $p.RemoteIPAddress = $r.remoteIP }
   if ($r.remotePort) { $p.RemotePort = [string]$r.remotePort }
+  if ($r.localPort) { $p.LocalPort = [string]$r.localPort }
   Add-VMNetworkAdapterExtendedAcl @p | Out-Null
 }
 `
 
 // scriptBackup writes a standalone dynamic VHDX of the disk to $A.dest. A
-// running VM gets a temporary checkpoint: the frozen parent disk is the
-// point-in-time state, so the VM keeps running while it is copied.
+// running VM gets a temporary checkpoint with a unique name (a stale one
+// from a crashed run must not make Get-VMSnapshot return an array): the
+// frozen parent disk is the point-in-time state, so the VM keeps running
+// while it is copied. Checkpoints of earlier, interrupted backups (older
+// than 12 hours, so a long running backup of another process is spared)
+// are merged away first.
 const scriptBackup = `$vm = Get-VM -Name $A.name
+Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue |
+  Where-Object { $_.Name -like 'tb-backup*' -and $_.CreationTime -lt (Get-Date).AddHours(-12) } |
+  Remove-VMSnapshot -ErrorAction SilentlyContinue
 $src = ($vm.HardDrives | Where-Object { $_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 0 } | Select-Object -First 1).Path
 $snap = $null
 try {
   if ($vm.State -ne 'Off') {
-    Checkpoint-VM -VM $vm -SnapshotName 'tb-backup'
-    $snap = Get-VMSnapshot -VM $vm -Name 'tb-backup'
+    $snapName = 'tb-backup-' + [guid]::NewGuid().ToString('N').Substring(0, 12)
+    $snap = Checkpoint-VM -VM $vm -SnapshotName $snapName -Passthru
     $src = ($snap.HardDrives | Where-Object { $_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 0 } | Select-Object -First 1).Path
   }
   if (Test-Path -LiteralPath $A.dest) { Remove-Item -LiteralPath $A.dest -Force }
@@ -154,21 +162,54 @@ try {
 (Get-VHD -Path $A.dest) | Select-Object @{n='size';e={[int64]$_.Size}} | ConvertTo-Json -Compress
 `
 
-// scriptRestore replaces the system disk with a backup's VHDX (VM off).
+// scriptRestore replaces the system disk with a backup's VHDX (VM off). The
+// backup is copied next to the disk first (free space checked, result
+// verified); only then are the disks swapped, and the old disk is deleted
+// last, so a failed copy never costs the existing disk.
 const scriptRestore = `$vm = Get-VM -Name $A.name
 if ($vm.State -ne 'Off') { Stop-VM -VM $vm -TurnOff -Force -Confirm:$false }
 Get-VMSnapshot -VM $vm -ErrorAction SilentlyContinue | Remove-VMSnapshot -ErrorAction SilentlyContinue
 $t = 0
 while ((Get-VM -Name $A.name).Status -like '*Merging*' -and $t -lt 600) { Start-Sleep -Seconds 1; $t++ }
 $old = $vm.HardDrives | Where-Object { $_.ControllerNumber -eq 0 -and $_.ControllerLocation -eq 0 } | Select-Object -First 1
+$new = $A.disk + '.restore'
+$need = (Get-Item -LiteralPath $A.src).Length
+$free = (Get-PSDrive -Name (Split-Path -Qualifier $A.disk).TrimEnd(':')).Free
+if ($free -lt $need) { throw ('not enough free space to restore: need ' + $need + ' bytes, have ' + $free) }
+if (Test-Path -LiteralPath $new) { Remove-Item -LiteralPath $new -Force }
+try {
+  Copy-Item -LiteralPath $A.src -Destination $new -Force
+  if ((Get-Item -LiteralPath $new).Length -ne $need) { throw 'restored disk has the wrong size' }
+  $v = Get-VHD -Path $new
+  if ($A.sizeBytes -gt 0 -and $A.sizeBytes -gt $v.Size) { Resize-VHD -Path $new -SizeBytes ([uint64]$A.sizeBytes) }
+} catch {
+  Remove-Item -LiteralPath $new -Force -ErrorAction SilentlyContinue
+  throw
+}
+$bak = $null
 if ($old) {
   Remove-VMHardDiskDrive -VMHardDiskDrive $old
-  Remove-Item -LiteralPath $old.Path -Force
+  if (Test-Path -LiteralPath $old.Path) {
+    $bak = $old.Path + '.old'
+    if (Test-Path -LiteralPath $bak) { Remove-Item -LiteralPath $bak -Force }
+    Move-Item -LiteralPath $old.Path -Destination $bak -Force
+  }
 }
-Copy-Item -LiteralPath $A.src -Destination $A.disk -Force
-if ($A.sizeBytes -gt 0 -and $A.sizeBytes -gt (Get-VHD -Path $A.disk).Size) { Resize-VHD -Path $A.disk -SizeBytes ([uint64]$A.sizeBytes) }
-$dd = Add-VMHardDiskDrive -VM $vm -Path $A.disk -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 0 -Passthru
-Set-VMFirmware -VM $vm -FirstBootDevice $dd
+try {
+  Move-Item -LiteralPath $new -Destination $A.disk -Force
+  $dd = Add-VMHardDiskDrive -VM $vm -Path $A.disk -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 0 -Passthru
+  Set-VMFirmware -VM $vm -FirstBootDevice $dd
+} catch {
+  # roll back to the old disk
+  if ($bak) {
+    Remove-Item -LiteralPath $A.disk -Force -ErrorAction SilentlyContinue
+    Move-Item -LiteralPath $bak -Destination $A.disk -Force
+    $dd = Add-VMHardDiskDrive -VM $vm -Path $A.disk -ControllerType SCSI -ControllerNumber 0 -ControllerLocation 0 -Passthru
+    Set-VMFirmware -VM $vm -FirstBootDevice $dd
+  }
+  throw
+}
+if ($bak) { Remove-Item -LiteralPath $bak -Force }
 `
 
 // scriptResize changes vCPUs/RAM (stopped) and grows the disk.

@@ -254,3 +254,19 @@ func TestHostnameValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestLinuxHyperVGuest(t *testing.T) {
+	has := func(p Params) bool {
+		s, err := Linux(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return strings.Contains(string(s.UserData), "hyperv-daemons") && strings.Contains(string(s.UserData), "linux-cloud-tools-virtual")
+	}
+	if has(Params{InstanceID: "a", Hostname: "h", User: "u", Password: "p"}) {
+		t.Error("hyperv daemons installed on non-hyperv hosts")
+	}
+	if !has(Params{InstanceID: "a", Hostname: "h", User: "u", Password: "p", HyperVGuest: true}) {
+		t.Error("hyperv daemons missing")
+	}
+}

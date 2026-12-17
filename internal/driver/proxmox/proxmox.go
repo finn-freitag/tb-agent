@@ -84,6 +84,13 @@ type Config struct {
 	// AllowPrivate are private destinations "internet" devices may still
 	// reach (e.g. a LAN DNS resolver or proxy). DHCP and DNS are always allowed.
 	AllowPrivate []string `yaml:"allow_private"`
+	// AllowIPv6 lets "internet" devices use global IPv6. Default false:
+	// guest IPv6 is dropped (outside NDP), because the agent cannot know
+	// which global prefixes are your LAN. When enabled, list the LAN's
+	// global/ULA prefixes in DenyNets (fe80::/10 and fc00::/7 are always denied).
+	AllowIPv6 bool `yaml:"allow_ipv6"`
+	// DenyNets are extra CIDRs "internet" devices must not reach.
+	DenyNets []string `yaml:"deny_nets"`
 	// CloudInit: "seed-iso" (default): the agent's NoCloud seed uploaded as
 	// ISO (all guest profiles, packages and scripts); "pve": PVE's built-in
 	// cloud-init drive (ciuser/cipassword/sshkeys/ipconfig0; cloud-init
@@ -122,7 +129,7 @@ func init() {
 }
 
 // privateNets are blocked for "internet" devices.
-var privateNets = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7"}
+var privateNets = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"}
 
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]*$`)
 
@@ -203,6 +210,11 @@ func New(env driver.Env, c Config) (*Driver, error) {
 			if _, err := netip.ParseAddr(cidr); err != nil {
 				return nil, fmt.Errorf("proxmox: allow_private: %q is not an IP or CIDR", cidr)
 			}
+		}
+	}
+	for _, cidr := range c.DenyNets {
+		if _, err := netip.ParsePrefix(cidr); err != nil {
+			return nil, fmt.Errorf("proxmox: deny_nets: %q is not a CIDR", cidr)
 		}
 	}
 	for _, s := range append([]string{c.Storage, c.ImageStorage, c.BackupStorage, c.Bridge, c.Pool}, c.Nodes...) {
@@ -607,7 +619,7 @@ func (d *Driver) seedVolume(deviceID string) string {
 	return d.cfg.ImageStorage + ":iso/" + driver.DomainName(deviceID) + "-cidata.iso"
 }
 
-func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report driver.Reporter) (*vmRef, error) {
+func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report driver.Reporter) (ref *vmRef, rerr error) {
 	tpl := spec.GetTemplate()
 	family := tpl.GetFamily()
 	if !slices.Contains(d.cfg.Families, family) {
@@ -670,6 +682,15 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		if err := d.deleteVolume(ctx, node, d.cfg.ImageStorage, d.seedVolume(spec.DeviceId)); err != nil {
 			return nil, err
 		}
+		// The seed carries the password: never leave it on the storage if
+		// the create fails (also after a partial upload).
+		defer func() {
+			if rerr != nil {
+				if err := d.deleteVolume(context.WithoutCancel(ctx), node, d.cfg.ImageStorage, d.seedVolume(spec.DeviceId)); err != nil {
+					d.log.Warn("delete seed ISO after failed create", "device", spec.DeviceId, "err", err)
+				}
+			}
+		}()
 		upid, err := d.api.uploadFile(ctx, node, d.cfg.ImageStorage, "iso", name, int64(len(iso)), strings.NewReader(string(iso)))
 		if err == nil {
 			err = d.api.waitTask(ctx, node, upid, nil)
@@ -902,28 +923,34 @@ func (d *Driver) growDisk(ctx context.Context, vm *vmRef, key string, gb int64) 
 //	to connections from outside (the agent's forwards) pass, because
 //	the PVE firewall is stateful.
 //
-// internet: outbound ACCEPT, but private ranges dropped except DNS and
-//
-//	allow_private.
+// offline: policy_out DROP. internet: outbound ACCEPT, but private ranges,
+// link-local, deny_nets and (unless allow_ipv6) all IPv6 dropped, except
+// DNS and allow_private. DHCP is not the firewall's "dhcp" option (it
+// accepts UDP 67/68 to any address, a data channel for an offline guest):
+// an explicit rule allows the DHCPv4 client to talk to the broadcast
+// address only (rebind/discover; unicast renewals fall back to those).
 func (d *Driver) setupFirewall(ctx context.Context, vm *vmRef, policy string) error {
 	out := "ACCEPT"
 	if policy == driver.PolicyOffline {
 		out = "DROP"
 	}
-	opts := url.Values{"enable": {"1"}, "policy_in": {"ACCEPT"}, "policy_out": {out}, "dhcp": {"1"}, "ndp": {"1"}, "macfilter": {"1"}}
+	opts := url.Values{"enable": {"1"}, "policy_in": {"ACCEPT"}, "policy_out": {out}, "dhcp": {"0"}, "ndp": {"1"}, "macfilter": {"1"}}
 	if err := d.api.do(ctx, http.MethodPut, vm.path("/firewall/options"), opts, nil); err != nil {
 		return fmt.Errorf("proxmox: firewall options: %w", err)
 	}
-	if policy == driver.PolicyOffline {
-		return nil
-	}
-	var rules []url.Values
-	for _, c := range d.cfg.AllowPrivate {
-		rules = append(rules, url.Values{"type": {"out"}, "action": {"ACCEPT"}, "dest": {c}})
-	}
-	rules = append(rules, url.Values{"type": {"out"}, "action": {"ACCEPT"}, "macro": {"DNS"}})
-	for _, c := range privateNets {
-		rules = append(rules, url.Values{"type": {"out"}, "action": {"DROP"}, "dest": {c}})
+	rules := []url.Values{{"type": {"out"}, "action": {"ACCEPT"}, "proto": {"udp"}, "sport": {"68"}, "dport": {"67"}, "dest": {"255.255.255.255"}}}
+	if policy != driver.PolicyOffline {
+		for _, c := range d.cfg.AllowPrivate {
+			rules = append(rules, url.Values{"type": {"out"}, "action": {"ACCEPT"}, "dest": {c}})
+		}
+		rules = append(rules, url.Values{"type": {"out"}, "action": {"ACCEPT"}, "macro": {"DNS"}})
+		deny := append(slices.Clone(privateNets), d.cfg.DenyNets...)
+		if !d.cfg.AllowIPv6 {
+			deny = append(deny, "::/0")
+		}
+		for _, c := range deny {
+			rules = append(rules, url.Values{"type": {"out"}, "action": {"DROP"}, "dest": {c}})
+		}
 	}
 	for i, r := range rules {
 		r.Set("enable", "1")
@@ -938,7 +965,11 @@ func (d *Driver) setupFirewall(ctx context.Context, vm *vmRef, policy string) er
 
 // --- images ------------------------------------------------------------------
 
-// importName is the base image file name in the image storage.
+// importName is the base image file name in the image storage. The name is
+// derived from url and sha256 only, so a moving URL ("latest") stays pinned
+// to the first download, exactly like internal/images and the libvirt
+// driver's base volumes do; pin a new sha256 (or delete the import volume)
+// to refresh.
 func importName(img *agentv1.ImageSpec, format string) string {
 	h := sha256.Sum256([]byte(img.GetUrl() + "|" + img.GetSha256()))
 	return "tb-base-" + hex.EncodeToString(h[:8]) + "." + format
@@ -980,6 +1011,10 @@ func (d *Driver) ensureBase(ctx context.Context, node string, img *agentv1.Image
 		if img.GetSha256() != "" {
 			f.Set("checksum", img.GetSha256())
 			f.Set("checksum-algorithm", "sha256")
+		} else {
+			// PVE can only verify what the template pins; TLS is the only
+			// integrity protection then (see docs/drivers/proxmox.md).
+			d.log.Warn("image has no sha256: downloaded by PVE without a checksum", "url", img.GetUrl())
 		}
 		var upid string
 		if err := d.api.do(ctx, http.MethodPost, "/nodes/"+url.PathEscape(node)+"/storage/"+url.PathEscape(d.cfg.ImageStorage)+"/download-url", f, &upid); err != nil {

@@ -1,6 +1,7 @@
 package proxmox
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -191,33 +192,34 @@ func (c *client) send(hc *http.Client, req *http.Request, method, path string, o
 
 // uploadFile streams r as multipart upload to
 // POST /nodes/{node}/storage/{storage}/upload (content iso / import) and
-// returns the task UPID.
+// returns the task UPID. pveproxy (AnyEvent::HTTPD) does not accept chunked
+// request bodies (501), so the request carries an exact Content-Length:
+// the multipart prefix and suffix are rendered up front and size is the
+// exact number of bytes r yields.
 func (c *client) uploadFile(ctx context.Context, node, storage, content, filename string, size int64, r io.Reader) (string, error) {
 	path := "/nodes/" + url.PathEscape(node) + "/storage/" + url.PathEscape(storage) + "/upload"
-	pr, pw := io.Pipe()
-	mw := multipart.NewWriter(pw)
-	go func() {
-		err := func() error {
-			if err := mw.WriteField("content", content); err != nil {
-				return err
-			}
-			fw, err := mw.CreateFormFile("filename", filename)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(fw, r); err != nil {
-				return err
-			}
-			return mw.Close()
-		}()
-		pw.CloseWithError(err)
-	}()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, pr)
+	var head, tail bytes.Buffer
+	mw := multipart.NewWriter(&head)
+	if err := mw.WriteField("content", content); err != nil {
+		return "", err
+	}
+	if _, err := mw.CreateFormFile("filename", filename); err != nil {
+		return "", err
+	}
+	// head now ends right before the file bytes; the trailer follows them.
+	tw := multipart.NewWriter(&tail)
+	_ = tw.SetBoundary(mw.Boundary())
+	if err := tw.Close(); err != nil {
+		return "", err
+	}
+	prefix, suffix := head.Bytes(), tail.Bytes()
+	body := io.MultiReader(bytes.NewReader(prefix), io.LimitReader(r, size), bytes.NewReader(suffix))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.base+path, io.NopCloser(body))
 	if err != nil {
 		return "", err
 	}
+	req.ContentLength = int64(len(prefix)) + size + int64(len(suffix))
 	req.Header.Set("Content-Type", mw.FormDataContentType())
-	_ = size // PVE accepts chunked uploads; size is only used for progress by callers
 	var upid string
 	err = c.send(c.upload, req, http.MethodPost, path, &upid)
 	return upid, err

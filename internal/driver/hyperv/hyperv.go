@@ -33,6 +33,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -43,6 +44,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/hostinfo"
+	"github.com/finn-freitag/tb-agent/internal/winsec"
 )
 
 // Config is the drivers.hyperv section of node.yaml.
@@ -60,6 +62,14 @@ type Config struct {
 	// AllowPrivate are private destinations "internet" devices may still
 	// reach (e.g. a LAN DNS resolver). DHCP and DNS are always allowed.
 	AllowPrivate []string `yaml:"allow_private"`
+	// AllowIPv6 lets "internet" devices use global IPv6. Default false:
+	// all guest IPv6 traffic is dropped, because the agent cannot know
+	// which global prefixes are your LAN. When enabled, DenyNets should list
+	// the LAN's global/ULA prefixes (fe80::/10 and fc00::/7 are always denied).
+	AllowIPv6 bool `yaml:"allow_ipv6"`
+	// DenyNets are extra CIDRs "internet" devices must not reach (e.g. the
+	// LAN's global IPv6 prefix or other routed IPv4 ranges).
+	DenyNets []string `yaml:"deny_nets"`
 	// QemuImg converts base images (default "qemu-img" from PATH).
 	QemuImg string `yaml:"qemu_img"`
 	// PowerShell is the executable (default powershell.exe).
@@ -141,6 +151,11 @@ func New(env driver.Env, c Config, ps Runner) (*Driver, error) {
 	for _, a := range c.AllowPrivate {
 		if _, err := netip.ParsePrefix(a); err != nil {
 			return nil, fmt.Errorf("hyperv: allow_private %q: want CIDR", a)
+		}
+	}
+	for _, a := range c.DenyNets {
+		if _, err := netip.ParsePrefix(a); err != nil {
+			return nil, fmt.Errorf("hyperv: deny_nets %q: want CIDR", a)
 		}
 	}
 	if c.QemuImg == "" {
@@ -387,9 +402,18 @@ func (d *Driver) shutdown(ctx context.Context, id string) error {
 // whether the VM gets a vTPM.
 func (d *Driver) firmware(spec *agentv1.DeviceSpec) (secureBoot string, tpm bool, err error) {
 	tpl := spec.GetTemplate()
-	override := strings.ToLower(tpl.GetParams()["hyperv.secure_boot"])
-	if v := strings.ToLower(spec.GetParams()["hyperv.secure_boot"]); v != "" {
-		override = v
+	// Precedence (low to high): node config, generic template params
+	// (secure_boot, tpm; same meaning as for the proxmox driver),
+	// hyperv.* template params, hyperv.* device params.
+	param := func(key string) string {
+		v := strings.ToLower(tpl.GetParams()[key])
+		if x := strings.ToLower(tpl.GetParams()["hyperv."+key]); x != "" {
+			v = x
+		}
+		if x := strings.ToLower(spec.GetParams()["hyperv."+key]); x != "" {
+			v = x
+		}
+		return v
 	}
 	on := templateLinux
 	switch tpl.GetFamily() {
@@ -407,14 +431,23 @@ func (d *Driver) firmware(spec *agentv1.DeviceSpec) (secureBoot string, tpm bool
 	default:
 		return "", false, fmt.Errorf("hyperv: family %q is not supported", tpl.GetFamily())
 	}
-	switch override {
+	switch v := param("secure_boot"); v {
 	case "":
 	case "off", "false", "0":
 		secureBoot = "off"
 	case "on", "true", "1":
 		secureBoot = on
 	default:
-		return "", false, fmt.Errorf("hyperv: invalid hyperv.secure_boot %q (want on or off)", override)
+		return "", false, fmt.Errorf("hyperv: invalid secure_boot %q (want on or off)", v)
+	}
+	switch v := param("tpm"); v {
+	case "":
+	case "off", "false", "0":
+		tpm = false
+	case "on", "true", "1":
+		tpm = true
+	default:
+		return "", false, fmt.Errorf("hyperv: invalid tpm %q (want on or off)", v)
 	}
 	return secureBoot, tpm, nil
 }
@@ -514,6 +547,9 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 
 	// 3. Seed.
 	report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Creating VM")
+	if err := d.protectPath(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(d.vmDir(id), 0o755); err != nil {
 		return err
 	}
@@ -536,7 +572,7 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		}
 		seed, err := cloudinit.ForProfile(profile, cloudinit.Params{
 			InstanceID: id, Hostname: spec.GetHostname(), User: tpl.GetDefaultUser(), Password: password,
-			SSHKeys: spec.GetSshAuthorizedKeys(), ProductKey: productKey,
+			SSHKeys: spec.GetSshAuthorizedKeys(), ProductKey: productKey, HyperVGuest: true,
 		}.WithTemplate(tpl.GetParams()))
 		if err != nil {
 			return cleanup(err)
@@ -545,7 +581,7 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		if err != nil {
 			return cleanup(err)
 		}
-		if err := os.WriteFile(d.seedPath(id), iso, 0o644); err != nil {
+		if err := os.WriteFile(d.seedPath(id), iso, 0o600); err != nil {
 			return cleanup(err)
 		}
 		args.ISO = d.seedPath(id)
@@ -563,6 +599,17 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 	}
 	d.log.Info("device created", "device", id, "template", tpl.GetId())
 	return nil
+}
+
+// protectPath restricts the driver's path (seed ISOs with passwords, VM
+// disks) to SYSTEM and Administrators. Hyper-V adds the ACEs its VM worker
+// processes need to the files it attaches (VHDX, ISO) itself. A no-op
+// outside Windows.
+func (d *Driver) protectPath() error {
+	if err := os.MkdirAll(d.cfg.Path, 0o755); err != nil {
+		return err
+	}
+	return winsec.Protect(d.cfg.Path)
 }
 
 // ensureSwitch creates the managed NAT switch if nat_subnet is configured.
@@ -605,7 +652,10 @@ func imageFormat(p string) (string, error) {
 }
 
 // ensureBase returns the cached read-only VHDX of the image, converting it
-// with qemu-img on first use (VHDX files are used as they are).
+// with qemu-img on first use (VHDX files are used as they are). The cache
+// key is url and sha256 only: like the agent's image cache (internal/images)
+// and the libvirt driver's base volumes, a moving URL ("latest") stays
+// pinned to its first download until a new sha256 is pinned.
 func (d *Driver) ensureBase(ctx context.Context, img *agentv1.ImageSpec, local string, report driver.Reporter) (string, error) {
 	h := sha256.Sum256([]byte(img.GetUrl() + "|" + img.GetSha256()))
 	dst := filepath.Join(d.basesDir(), "tb-base-"+hex.EncodeToString(h[:8])+".vhdx")
@@ -668,24 +718,32 @@ type aclRule struct {
 	Protocol   string `json:"protocol,omitempty"`
 	RemoteIP   string `json:"remoteIP,omitempty"`
 	RemotePort int    `json:"remotePort,omitempty"`
+	LocalPort  int    `json:"localPort,omitempty"`
 	Stateful   bool   `json:"stateful,omitempty"`
 }
 
-var privateNets = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7"}
+var privateNets = []string{"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "fc00::/7", "fe80::/10"}
 
 // aclRules builds the port ACLs of a network policy.
 //
 //	offline:  inbound allowed (stateful, so the agent's forwarded
-//	          connections get their replies), DHCP allowed, all other
-//	          outbound traffic denied.
+//	          connections get their replies), DHCPv4 allowed (client port
+//	          68 to the broadcast address and the NAT gateway only), all
+//	          other outbound traffic (including all IPv6) denied.
 //	internet: as offline, but outbound to the internet is allowed; private
-//	          ranges are denied except DNS and allow_private.
+//	          ranges, link-local, deny_nets and (unless allow_ipv6) all of
+//	          IPv6 are denied except DNS and allow_private.
 func (d *Driver) aclRules(policy string) []aclRule {
 	rules := []aclRule{
 		{Action: "Allow", Direction: "Inbound", Weight: 1000, Protocol: "TCP", Stateful: true},
 		{Action: "Allow", Direction: "Inbound", Weight: 1000, Protocol: "UDP", Stateful: true},
 		{Action: "Allow", Direction: "Inbound", Weight: 1000, Protocol: "ICMP"},
-		{Action: "Allow", Direction: "Outbound", Weight: 900, Protocol: "UDP", RemotePort: 67}, // DHCP
+		// DHCPv4 client: discover/request/rebind go to the broadcast address.
+		{Action: "Allow", Direction: "Outbound", Weight: 900, Protocol: "UDP", LocalPort: 68, RemotePort: 67, RemoteIP: "255.255.255.255/32"},
+	}
+	if p, err := netip.ParsePrefix(d.cfg.NATSubnet); err == nil { // unicast renewals to the managed gateway
+		rules = append(rules, aclRule{Action: "Allow", Direction: "Outbound", Weight: 900, Protocol: "UDP", LocalPort: 68, RemotePort: 67,
+			RemoteIP: p.Masked().Addr().Next().String() + "/32"})
 	}
 	if policy == driver.PolicyOffline {
 		return append(rules, aclRule{Action: "Deny", Direction: "Outbound", Weight: 1})
@@ -697,7 +755,11 @@ func (d *Driver) aclRules(policy string) []aclRule {
 		aclRule{Action: "Allow", Direction: "Outbound", Weight: 700, Protocol: "UDP", RemotePort: 53},
 		aclRule{Action: "Allow", Direction: "Outbound", Weight: 700, Protocol: "TCP", RemotePort: 53},
 	)
-	for _, p := range privateNets {
+	deny := append(slices.Clone(privateNets), d.cfg.DenyNets...)
+	if !d.cfg.AllowIPv6 {
+		deny = append(deny, "::/0")
+	}
+	for _, p := range deny {
 		rules = append(rules, aclRule{Action: "Deny", Direction: "Outbound", Weight: 100, RemoteIP: p})
 	}
 	return append(rules, aclRule{Action: "Allow", Direction: "Outbound", Weight: 1})

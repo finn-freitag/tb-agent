@@ -17,9 +17,17 @@ services:
       - tb-agent-data:/var/lib/tb-agent
       # libvirt driver: the host's libvirt daemon socket.
       - /var/run/libvirt:/var/run/libvirt
-      # libvirt backups: UEFI variable stores and TPM state of the VMs.
-      - /var/lib/libvirt/qemu/nvram:/var/lib/libvirt/qemu/nvram
-      - /var/lib/libvirt/swtpm:/var/lib/libvirt/swtpm
+      # libvirt backups and restores of VMs with UEFI or a TPM (opt-in): the
+      # UEFI variable stores and the TPM state (swtpm, incl. its key
+      # material) live outside libvirt's storage pools, so the agent reads
+      # and writes them directly and needs these directories read-write.
+      # Left off by default: Docker would create missing host directories as
+      # root (e.g. on nodes without libvirt) and every compromise of this
+      # container would reach the VMs' TPM secrets. Without them backups
+      # and restores of such VMs fail with a clear error. Uncomment on nodes
+      # that use the libvirt driver with backups:
+      # - /var/lib/libvirt/qemu/nvram:/var/lib/libvirt/qemu/nvram
+      # - /var/lib/libvirt/swtpm:/var/lib/libvirt/swtpm
       # docker-qemu / android (redroid) drivers: the host's Docker daemon.
       # - /var/run/docker.sock:/var/run/docker.sock
       # lxc / incus-vm drivers: the host's Incus daemon.

@@ -28,6 +28,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/agent"
 	"github.com/finn-freitag/tb-agent/internal/config"
 	"github.com/finn-freitag/tb-agent/internal/version"
+	"github.com/finn-freitag/tb-agent/internal/winsec"
 )
 
 func main() {
@@ -62,6 +63,9 @@ func main() {
 		os.Exit(1)
 	}
 	log := newLogger(cfg, os.Stderr)
+	if cmd == "run" {
+		protectState(cfg, *cfgPath, log)
+	}
 
 	a, err := agent.New(cfg, log)
 	if err != nil {
@@ -123,4 +127,17 @@ func envOr(k, def string) string {
 		return v
 	}
 	return def
+}
+
+// protectState restricts the data directory and the node config to SYSTEM
+// and Administrators on Windows (no-op elsewhere, where 0600/0700 apply).
+// Failing is not fatal for an interactive run but is logged loudly.
+func protectState(cfg *config.Config, cfgPath string, log *slog.Logger) {
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		log.Warn("create data_dir", "err", err)
+		return
+	}
+	if err := winsec.Protect(cfg.DataDir, cfgPath); err != nil {
+		log.Warn("could not restrict access to the agent's state (client key, passwords, license keys): fix the permissions of data_dir and the config manually", "err", err)
+	}
 }

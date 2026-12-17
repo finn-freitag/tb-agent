@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 
@@ -91,10 +92,20 @@ func (e *emulator) createBackup(id string, b driver.Backup, progress func(string
 	if e.running(id) {
 		p := e.pid(id)
 		progress("Pausing device")
-		if err := groupStop(p); err != nil {
+		// The marker lets a restarted agent resume an emulator it left
+		// frozen (resumePaused), e.g. after a crash or kill mid-copy.
+		marker := e.pausedMarker(id)
+		if err := os.WriteFile(marker, []byte(strconv.Itoa(p)), 0o640); err != nil {
 			return fmt.Errorf("pause device: %w", err)
 		}
-		defer groupCont(p)
+		if err := groupStop(p); err != nil {
+			os.Remove(marker)
+			return fmt.Errorf("pause device: %w", err)
+		}
+		defer func() {
+			groupCont(p)
+			os.Remove(marker)
+		}()
 	}
 	total := fsutil.Usage(src)
 	return fsutil.CopyTree(src, avdBackupDir(b), func(done int64) {
