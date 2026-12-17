@@ -9,6 +9,7 @@ One agent runs per host (a homelab server, a spare PC, a Mac mini, a Pi with pho
 | `libvirt` | KVM VMs via the host's libvirt (Linux, Windows) | Linux | implemented, tested against real libvirt |
 | `docker-qemu` | one container per VM (QEMU in Docker, e.g. dockur/windows) | Linux + Docker | tested (Linux + Windows guests) |
 | `lxc` | Linux system containers via Incus | Linux + Incus | tested with Incus 6.0 |
+| `incus-vm` | Linux VMs via Incus (type virtual-machine) | Linux + Incus | tested with Incus 6.0 |
 | `android` | redroid / Cuttlefish | Linux | redroid tested; Cuttlefish unit tested |
 | `orchard` | macOS VMs via Orchard/Tart (2 per Mac) | macOS | see `internal/driver/orchard` |
 | `usb-phone` | physical phones over USB | Linux/macOS | see `internal/driver/usbphone` |
@@ -145,7 +146,7 @@ The dashboard lists the backups each device should have (`DeviceSpec.backups`); 
 | libvirt | copy of the VM's overlay disk (only what changed against the base image), downloaded through the libvirt API, plus the UEFI variable store, the TPM state and firmware/machine/device-model metadata (`meta.json`), so Secure Boot and BitLocker guests survive a restore | VM paused (QEMU flushes its writes first) |
 | docker-qemu | copy of the device directory (disk image, dockur storage) | container paused |
 | android (redroid) | copy of the device's `/data` directory | container paused |
-| lxc | Incus snapshot `tb-backup-<id>` in the instance's storage pool | instance frozen |
+| lxc, incus-vm | Incus snapshot `tb-backup-<id>` in the instance's storage pool | instance frozen |
 
 Copies keep sparse files sparse and are reflinked on btrfs/xfs. A restore powers the device off, puts the backup in place and starts the device again (if its power is on); if the password was reset after the backup, the current password is applied again. The browser, orchard and usb-phone drivers don't support backups.
 
@@ -153,7 +154,7 @@ Copies keep sparse files sparse and are reflinked on btrfs/xfs. A restore powers
 
 Artifacts are blobs the dashboard keeps off the node. The agent moves them with the `Artifacts` gRPC service on a second mTLS connection with the node certificate, plus a short-lived token per transfer from the spec (never logged, never reported; the spec is persisted with mode 0600, rejected tokens are remembered as hashes only). Uploads are 1 MiB chunks with a sha256 trailer; downloads resume after interruptions and agent restarts (`<data_dir>/transfers/`), are checked against free space (keeping 2 GiB free) and verified before anything is used. Transient errors are retried with backoff (5 s to 5 min, 8 attempts); a rejected token (UNAUTHENTICATED) puts the transfer on hold and lists the artifact in `token_rejected_artifacts` until the dashboard sends a new token. Payloads are zstd compressed; multi-file payloads are tars of `manifest.json` + `data/` that are extracted under strict rules (only files and directories, clean names, manifest match, limits, `os.Root` confinement, zero blocks become holes).
 
-| | libvirt | docker-qemu | lxc | android, browser, orchard, usb-phone |
+| | libvirt | docker-qemu | lxc, incus-vm | android, browser, orchard, usb-phone |
 |---|---|---|---|---|
 | `backup_artifacts` (export, restore from artifact, also into new devices) | yes: disk flattened onto its base image inside the storage pool, NVRAM, TPM state, metadata | yes: the device directory | yes: Incus instance backup of the snapshot | no (redroid's `/data` needs uids/symlinks the artifact format can't carry) |
 | `image_capture` | yes: flattened qcow2, generalized with `virt-sysprep` when installed | Linux: boot disk as qcow2 (needs `qemu-img`), `virt-sysprep` when installed; not Windows | yes: Incus image (unified tarball, format `tar`); not generalized | no |

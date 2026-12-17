@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
@@ -98,6 +99,9 @@ func (c *incusClient) wait(ctx context.Context, r *response) error {
 	}
 	for {
 		wr, err := c.do(ctx, http.MethodGet, op+"/wait", url.Values{"timeout": {"30"}}, nil)
+		if waitTimedOut(ctx, err) {
+			continue // the operation runs longer (image downloads, VM starts)
+		}
 		if err != nil {
 			return err
 		}
@@ -123,6 +127,13 @@ func (c *incusClient) wait(ctx context.Context, r *response) error {
 		case <-time.After(200 * time.Millisecond):
 		}
 	}
+}
+
+// waitTimedOut reports whether a /wait request merely hit its 30 s timeout
+// (Incus answers it with an error "context deadline exceeded") while the
+// caller's context is still alive.
+func waitTimedOut(ctx context.Context, err error) bool {
+	return err != nil && ctx.Err() == nil && strings.Contains(err.Error(), "context deadline exceeded")
 }
 
 func (c *incusClient) ping(ctx context.Context) error {
@@ -157,6 +168,8 @@ type instance struct {
 	Type    string                       `json:"type"`
 	Config  map[string]string            `json:"config"`
 	Devices map[string]map[string]string `json:"devices,omitempty"`
+	// ExpandedDevices include the devices of the profiles.
+	ExpandedDevices map[string]map[string]string `json:"expanded_devices,omitempty"`
 }
 
 // fileExists reports whether a file exists inside a running instance.
@@ -327,6 +340,9 @@ func (c *incusClient) exec(ctx context.Context, name string, command []string, e
 	}
 	for {
 		wr, err := c.do(ctx, http.MethodGet, op+"/wait", url.Values{"timeout": {"30"}}, nil)
+		if waitTimedOut(ctx, err) {
+			continue
+		}
 		if err != nil {
 			return -1, err
 		}
@@ -436,4 +452,46 @@ func (c *incusClient) waitFingerprint(ctx context.Context, r *response) (string,
 		return "", errors.New("incus: the image operation returned no fingerprint")
 	}
 	return m.Metadata.Fingerprint, nil
+}
+
+// uploadMultipart POSTs a split image (metadata tarball + rootfs file) to
+// /1.0/images, streaming the rootfs, and returns the (async) response. The
+// part name rootfs.img (not rootfs) makes it a VM image.
+func (c *incusClient) uploadMultipart(ctx context.Context, path string, metadata []byte, rootfs io.Reader) (*response, error) {
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		part, err := mw.CreateFormFile("metadata", "metadata.tar.gz")
+		if err == nil {
+			_, err = part.Write(metadata)
+		}
+		if err == nil {
+			part, err = mw.CreateFormFile("rootfs.img", "rootfs.img")
+		}
+		if err == nil {
+			_, err = io.Copy(part, rootfs)
+		}
+		if err == nil {
+			err = mw.Close()
+		}
+		pw.CloseWithError(err)
+	}()
+	return c.upload(ctx, path, pr, map[string]string{"Content-Type": mw.FormDataContentType()})
+}
+
+// leases returns the DHCP leases of a managed network.
+func (c *incusClient) leases(ctx context.Context, network string) ([]lease, error) {
+	r, err := c.do(ctx, http.MethodGet, "/1.0/networks/"+url.PathEscape(network)+"/leases", nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	var out []lease
+	return out, json.Unmarshal(r.Metadata, &out)
+}
+
+type lease struct {
+	Hostname string `json:"hostname"`
+	Address  string `json:"address"`
+	Hwaddr   string `json:"hwaddr"`
+	Type     string `json:"type"`
 }

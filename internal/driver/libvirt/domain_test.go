@@ -6,8 +6,8 @@ import (
 
 	"encoding/xml"
 	golibvirt "github.com/digitalocean/go-libvirt"
-	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 	"github.com/finn-freitag/tb-agent/internal/driver"
+	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 	"strings"
 	"testing"
 )
