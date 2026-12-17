@@ -1,6 +1,7 @@
 package lxc
 
 import (
+	"archive/tar"
 	"context"
 	"encoding/json"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
@@ -28,6 +30,7 @@ func TestBackupArtifactsAndResize(t *testing.T) {
 	var imported []byte
 	var put map[string]any
 	var copied map[string]any
+	var failPut atomic.Bool
 	h := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		p := r.URL.Path
 		switch {
@@ -66,6 +69,10 @@ func TestBackupArtifactsAndResize(t *testing.T) {
 			fi.instances[b.Name] = in
 			fi.mu.Unlock()
 			fi.async(w)
+		case r.Method == http.MethodPut && failPut.Load() && strings.HasPrefix(p, "/1.0/instances/") && !strings.HasSuffix(p, "/state"):
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(400)
+			w.Write([]byte(`{"type":"error","error":"Invalid config: bad volatile key","error_code":400}`))
 		case r.Method == http.MethodPut && strings.HasPrefix(p, "/1.0/instances/") && !strings.HasSuffix(p, "/state"):
 			json.NewDecoder(r.Body).Decode(&put)
 			fi.mu.Lock()
@@ -113,14 +120,28 @@ func TestBackupArtifactsAndResize(t *testing.T) {
 		t.Fatal("temporary instance left behind")
 	}
 
+	// The artifact's tarball is attacker-controlled: it asks for a
+	// privileged instance with raw.lxc and a host disk device.
+	evil := makeTar(t, []entry{
+		{hdr: tar.Header{Name: "backup/index.yaml"}, data: strings.ReplaceAll(evilIndex, "virtual-machine", "container")},
+		{hdr: tar.Header{Name: "backup/container/rootfs/etc/hostname"}, data: "guest"},
+	})
+	if err := os.WriteFile(filepath.Join(exp.Dir, exportFile), evil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	// Import into a new device.
 	n := spec()
 	n.DeviceId, n.NetworkPolicy = "d2", "offline"
 	if err := d.ImportBackup(ctx, n, exp.Dir, &agentv1.ArtifactInfo{}, progress); err != nil {
 		t.Fatal(err)
 	}
-	if string(imported) != "incus-backup-tarball" {
-		t.Fatal("tarball not imported")
+	if got := readTar(t, imported); strings.Contains(got["backup/index.yaml"], "raw.lxc") || strings.Contains(got["backup/index.yaml"], "privileged") ||
+		!strings.Contains(got["backup/index.yaml"], "image.os") || got["backup/container/rootfs/etc/hostname"] != "guest" {
+		t.Fatalf("tarball not imported sanitized: %q", got)
+	}
+	if fi.instances["tb-d2-old"] != nil || fi.instances["tb-d2-xfer"] != nil {
+		t.Fatal("temporary instances left behind")
 	}
 	in := fi.instances["tb-d2"]
 	if in == nil || in.Config[keyDevice] != "d2" || in.Config["volatile.eth0.hwaddr"] != "" || in.Config["volatile.cloud-init.instance-id"] != "iid-1" ||
@@ -133,6 +154,45 @@ func TestBackupArtifactsAndResize(t *testing.T) {
 	r, err := d.AppliedResources(ctx, "d2")
 	if err != nil || r.GetVcpus() != 2 || r.GetRamMb() != 2048 || r.GetStorageGb() != 10 || r.GetCpuCapPercent() != 25 {
 		t.Fatalf("applied %v %v", r, err)
+	}
+	// Importing over an existing device: if the new instance can't be
+	// configured it is deleted and the old one is back.
+	fi.mu.Lock()
+	fi.instances["tb-d2"].Config["user.marker"] = "old-instance"
+	fi.mu.Unlock()
+	failPut.Store(true)
+	err = d.ImportBackup(ctx, n, exp.Dir, &agentv1.ArtifactInfo{}, progress)
+	failPut.Store(false)
+	if err == nil {
+		t.Fatal("import with a failing configuration succeeded")
+	}
+	fi.mu.Lock()
+	cur, aside, xfer := fi.instances["tb-d2"], fi.instances["tb-d2-old"], fi.instances["tb-d2-xfer"]
+	fi.mu.Unlock()
+	if cur == nil || cur.Config["user.marker"] != "old-instance" || aside != nil || xfer != nil {
+		t.Fatalf("after failed import: current=%+v aside=%v xfer=%v", cur, aside, xfer)
+	}
+	// An import that fails before the swap leaves the old instance alone.
+	if err := os.WriteFile(filepath.Join(exp.Dir, exportFile), []byte("not a tarball"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ImportBackup(ctx, n, exp.Dir, &agentv1.ArtifactInfo{}, progress); err == nil {
+		t.Fatal("garbage tarball imported")
+	}
+	if fi.instances["tb-d2"] == nil || fi.instances["tb-d2"].Config["user.marker"] != "old-instance" {
+		t.Fatal("old instance lost")
+	}
+	// A leftover of an interrupted import (old instance still aside, nothing
+	// under the real name) gets its name back.
+	fi.mu.Lock()
+	fi.instances["tb-d2-old"] = fi.instances["tb-d2"]
+	delete(fi.instances, "tb-d2")
+	fi.mu.Unlock()
+	if err := d.recoverAside(ctx, "tb-d2", "tb-d2-old"); err != nil {
+		t.Fatal(err)
+	}
+	if fi.instances["tb-d2"] == nil || fi.instances["tb-d2-old"] != nil {
+		t.Fatal("interrupted import not recovered")
 	}
 	// Resize live: one PATCH with config + root device.
 	n.Resources.RamMb, n.Resources.StorageGb = 4096, 20

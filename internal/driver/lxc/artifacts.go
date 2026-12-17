@@ -157,6 +157,13 @@ func (d *Driver) deleteInstance(ctx context.Context, iname string) error {
 // replaced by the imported one (keeping its local devices); Incus can't
 // move snapshots between instances, so the device's local backups are
 // lost by an artifact restore.
+//
+// The tarball is untrusted: its configuration (config keys, devices,
+// profiles ...) is rebuilt from allowlists before Incus sees it (see
+// sanitize.go) and the imported instance gets the spec's identity right
+// away. The old instance is only renamed aside until the new one is in
+// place; if anything fails the old one comes back and the imported one is
+// deleted.
 func (d *Driver) ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir string, info *agentv1.ArtifactInfo, progress func(string)) error {
 	var meta lxcMeta
 	if b, err := os.ReadFile(filepath.Join(dir, metaFile)); err == nil {
@@ -166,34 +173,128 @@ func (d *Driver) ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir
 		return fmt.Errorf("lxc: the backup is a %s, the device a %s", meta.Type, d.ArtifactBackend(spec))
 	}
 	iname := driver.DomainName(spec.DeviceId)
+	aside := asideName(spec.DeviceId)
+	bg := context.WithoutCancel(ctx)
+	if err := d.recoverAside(ctx, iname, aside); err != nil {
+		return err
+	}
 	old, err := d.incus.get(ctx, iname)
 	if err != nil && !errors.Is(err, errNotFound) {
 		return err
 	}
+	body, err := d.buildCreate(withoutImage(spec))
+	if err != nil {
+		return err
+	}
+	safe := safeSpec{
+		Type: d.ArtifactBackend(spec), Profiles: d.cfg.Profiles, Pool: d.cfg.StoragePool,
+		Devices: map[string]map[string]string{"root": body.Devices["root"]},
+	}
+	progress("Checking backup")
+	clean := filepath.Join(dir, exportFile+".clean")
+	defer os.Remove(clean)
+	facts, err := sanitizeFile(filepath.Join(dir, exportFile), clean, safe)
+	if err != nil {
+		return fmt.Errorf("lxc: %w", err)
+	}
 	tmp := xferName(spec.DeviceId)
 	_ = d.deleteInstance(ctx, tmp)
 	progress("Importing")
-	if err := d.importInstance(ctx, tmp, filepath.Join(dir, exportFile)); err != nil {
-		_ = d.deleteInstance(context.WithoutCancel(ctx), tmp)
+	if err := d.importInstance(ctx, tmp, clean); err != nil {
+		_ = d.deleteInstance(bg, tmp)
 		return err
 	}
 	if old != nil {
 		progress("Powering off")
-		if err := d.deleteInstance(ctx, iname); err != nil {
-			_ = d.deleteInstance(context.WithoutCancel(ctx), tmp)
-			return err
+		if inst, err := d.incus.get(ctx, iname); err == nil && !strings.EqualFold(inst.Status, "Stopped") {
+			_ = d.incus.setState(ctx, iname, "stop", 0, true)
+		}
+		if err := d.renameInstance(ctx, iname, aside); err != nil {
+			_ = d.deleteInstance(bg, tmp)
+			return fmt.Errorf("lxc: set the old instance aside: %w", err)
 		}
 	}
-	r, err := d.incus.do(ctx, http.MethodPost, "/1.0/instances/"+url.PathEscape(tmp), nil, map[string]any{"name": iname})
-	if err == nil {
-		err = d.incus.wait(ctx, r)
+	// fail removes the imported instance and brings the old one back.
+	fail := func(err error) error {
+		_ = d.deleteInstance(bg, tmp)
+		_ = d.deleteInstance(bg, iname)
+		if old != nil {
+			if rerr := d.renameInstance(bg, aside, iname); rerr != nil {
+				return fmt.Errorf("%w (and the old instance could not be restored from %s: %v)", err, aside, rerr)
+			}
+		}
+		return err
 	}
-	if err != nil {
-		_ = d.deleteInstance(context.WithoutCancel(ctx), tmp)
+	if err := d.renameInstance(ctx, tmp, iname); err != nil {
+		_ = d.deleteInstance(bg, tmp)
+		if old != nil {
+			_ = d.renameInstance(bg, aside, iname)
+		}
 		return fmt.Errorf("lxc: rename imported instance: %w", err)
 	}
 	progress("Configuring")
-	return d.adoptInstance(ctx, spec, iname)
+	if err := d.adoptInstance(ctx, spec, iname, facts.PlainSeed); err != nil {
+		return fail(err)
+	}
+	if old != nil {
+		if err := d.deleteInstance(bg, aside); err != nil {
+			d.log().Warn("cannot delete the replaced instance", "instance", aside, "err", err)
+		}
+	}
+	return nil
+}
+
+// asideName is where the instance a restore replaces waits until the
+// new one is in place.
+func asideName(id string) string { return driver.DomainName(id) + "-old" }
+
+// recoverAside finishes an interrupted import: if the replaced instance is
+// still set aside, it either takes its name back (the import never
+// completed) or is deleted (a new instance is in place).
+func (d *Driver) recoverAside(ctx context.Context, iname, aside string) error {
+	if _, err := d.incus.get(ctx, aside); err != nil {
+		if errors.Is(err, errNotFound) {
+			return nil
+		}
+		return err
+	}
+	if _, err := d.incus.get(ctx, iname); errors.Is(err, errNotFound) {
+		return d.renameInstance(ctx, aside, iname)
+	} else if err != nil {
+		return err
+	}
+	return d.deleteInstance(ctx, aside)
+}
+
+// renameInstance renames a stopped instance.
+func (d *Driver) renameInstance(ctx context.Context, from, to string) error {
+	r, err := d.incus.do(ctx, http.MethodPost, "/1.0/instances/"+url.PathEscape(from), nil, map[string]any{"name": to})
+	if err == nil {
+		err = d.incus.wait(ctx, r)
+	}
+	return err
+}
+
+// sanitizeFile writes the sanitized copy of an Incus backup tarball.
+func sanitizeFile(src, dst string, s safeSpec) (*importFacts, error) {
+	in, err := os.Open(src)
+	if err != nil {
+		return nil, err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	facts, err := sanitizeBackup(in, out, s)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		_ = os.Remove(dst)
+		return nil, err
+	}
+	return facts, nil
 }
 
 // importInstance creates an instance from an Incus backup tarball.
@@ -213,7 +314,7 @@ func (d *Driver) importInstance(ctx context.Context, iname, tarball string) erro
 // adoptInstance gives an imported instance the spec's identity and
 // everything outside the guest: Tossbox keys, profiles, limits, root size,
 // NICs per network policy (new MAC addresses) and GPU.
-func (d *Driver) adoptInstance(ctx context.Context, spec *agentv1.DeviceSpec, iname string) error {
+func (d *Driver) adoptInstance(ctx context.Context, spec *agentv1.DeviceSpec, iname string, plainSeed bool) error {
 	inst, err := d.incus.get(ctx, iname)
 	if err != nil {
 		return err
@@ -224,13 +325,11 @@ func (d *Driver) adoptInstance(ctx context.Context, spec *agentv1.DeviceSpec, in
 	}
 	cfg := map[string]string{}
 	for k, v := range inst.Config {
-		switch {
-		case strings.HasPrefix(k, "volatile.") && (strings.HasSuffix(k, ".hwaddr") || strings.HasPrefix(k, "volatile.last_state")):
-			// New MAC addresses for the new device.
-		case strings.HasPrefix(k, "volatile."), strings.HasPrefix(k, "image."):
+		// Only the guest's identity is kept (same allowlist as the
+		// sanitized import; secureboot is a property of the guest's boot
+		// chain, not of the spec); new MAC addresses for the new device.
+		if k != "cloud-init.user-data" && safeConfigValue(k, v) {
 			cfg[k] = v
-		case k == "security.secureboot":
-			cfg[k] = v // a property of the guest's boot chain, not of the spec
 		}
 	}
 	for k, v := range body.Config {
@@ -246,7 +345,7 @@ func (d *Driver) adoptInstance(ctx context.Context, spec *agentv1.DeviceSpec, in
 		cfg["cloud-init.user-data"] = old
 	}
 	devices := body.Devices
-	if _, plain := inst.Devices[seedDevice]; plain && d.vm {
+	if plainSeed && d.vm {
 		// A plain cloud image keeps its network config bound to the old
 		// MAC address and has no agent to fix it: hand it a seed with a new
 		// instance id, so cloud-init configures the guest again.
