@@ -1,10 +1,13 @@
-// Package cloudinit builds NoCloud "cidata" seed ISOs for the cloud-init
-// (Linux) and cloudbase-init (Windows) guest profiles.
+// Package cloudinit builds the provisioning seed ISOs of the guest profiles:
+// NoCloud "cidata" for cloud-init (Linux, FreeBSD's nuageinit) and
+// cloudbase-init (Windows), and the "tbseed" ISO of the openbsd profile.
 package cloudinit
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/kdomanski/iso9660"
@@ -14,6 +17,9 @@ import (
 // Params are the per-device provisioning inputs.
 type Params struct {
 	InstanceID string // device id
+	// Family is the template family; "bsd" selects the FreeBSD (nuageinit)
+	// variant of the cloud-init profile. Empty means linux.
+	Family     string
 	Hostname   string
 	User       string // default user (template default_user)
 	Password   string
@@ -50,22 +56,40 @@ func (p Params) WithTemplate(params map[string]string) Params {
 	return p
 }
 
-// Seed holds the NoCloud files.
+// Seed holds the files of a seed ISO: the NoCloud meta-data and user-data,
+// or (Files set) arbitrary files under another volume label.
 type Seed struct {
 	MetaData []byte
 	UserData []byte
+	// Label is the ISO volume label ("" = "cidata").
+	Label string
+	// Files replace meta-data/user-data when set (openbsd profile).
+	Files []File
 }
 
-// ForProfile builds the seed for a guest profile ("cloud-init" or "cloudbase-init").
+// File is one file in the root directory of a seed ISO.
+type File struct {
+	Name    string
+	Content []byte
+}
+
+// ForProfile builds the seed for a guest profile ("cloud-init",
+// "cloudbase-init" or "openbsd"). For "cloud-init", p.Family "bsd" selects
+// the FreeBSD variant.
 func ForProfile(profile string, p Params) (Seed, error) {
 	if p.User == "" {
 		p.User = "tossbox"
 	}
 	switch profile {
 	case "cloud-init", "":
+		if p.Family == "bsd" {
+			return FreeBSD(p)
+		}
 		return Linux(p)
 	case "cloudbase-init":
 		return Windows(p), nil
+	case "openbsd":
+		return OpenBSD(p)
 	default:
 		return Seed{}, fmt.Errorf("cloudinit: unsupported guest profile %q", profile)
 	}
@@ -146,6 +170,108 @@ func Linux(p Params) (Seed, error) {
 	return Seed{MetaData: metaData(p), UserData: append([]byte("#cloud-config\n"), body...)}, nil
 }
 
+// FreeBSD builds a cloud-init seed for FreeBSD's nuageinit (base system,
+// 14.1+), which reads a subset of cloud-config: no systemd, bash or sudo in
+// the base system, so the user gets /bin/sh, sudo and rsync are installed
+// with pkg, and services are enabled with sysrc. runcmd entries are plain
+// strings (nuageinit runs them with /bin/sh). nuageinit doesn't create
+// directories for write_files, so the script goes to /root.
+func FreeBSD(p Params) (Seed, error) {
+	user := map[string]any{
+		"name":        p.User,
+		"sudo":        "ALL=(ALL) NOPASSWD:ALL",
+		"shell":       "/bin/sh",
+		"groups":      "wheel",
+		"lock_passwd": false,
+	}
+	if len(p.SSHKeys) > 0 {
+		user["ssh_authorized_keys"] = p.SSHKeys
+	}
+	pkgs := []string{"sudo", "rsync"}
+	runcmd := []any{"sysrc sshd_enable=YES; service sshd restart"}
+	if !p.NoGuestAgent {
+		pkgs = append(pkgs, "qemu-guest-agent")
+		runcmd = append(runcmd, "sysrc qemu_guest_agent_enable=YES; service qemu-guest-agent start")
+	}
+	pkgs = append(pkgs, p.Packages...)
+	cfg := map[string]any{
+		"hostname": p.Hostname,
+		"users":    []any{user},
+		"chpasswd": map[string]any{
+			"expire": false,
+			"users":  []any{map[string]any{"name": p.User, "password": p.Password, "type": "text"}},
+		},
+		"ssh_pwauth": true,
+		"packages":   pkgs,
+	}
+	if p.Script != "" {
+		cfg["write_files"] = []any{map[string]any{"path": "/root/tossbox-setup.sh", "permissions": "0755", "content": p.Script}}
+		runcmd = append(runcmd, "/bin/sh /root/tossbox-setup.sh > /var/log/tossbox-setup.log 2>&1")
+	}
+	cfg["runcmd"] = runcmd
+	body, err := yaml.Marshal(cfg)
+	if err != nil {
+		return Seed{}, err
+	}
+	return Seed{MetaData: metaData(p), UserData: append([]byte("#cloud-config\n"), body...)}, nil
+}
+
+// OpenBSDLabel is the volume label of the openbsd profile's seed ISO.
+const OpenBSDLabel = "tbseed"
+
+var openbsdUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,30}$`)
+
+// oneLine rejects values that would spill into further lines of a seed file.
+func oneLine(field, v string) error {
+	if strings.ContainsAny(v, "\r\n\x00") {
+		return fmt.Errorf("cloudinit: %s must be a single line", field)
+	}
+	return nil
+}
+
+// OpenBSD builds the seed of the openbsd guest profile: plain files read by
+// tossbox-firstboot in the image (tb-templates packer/openbsd, format in
+// tb-templates docs/FORMAT.md). Only setup.sh is ever executed.
+func OpenBSD(p Params) (Seed, error) {
+	if !openbsdUser.MatchString(p.User) {
+		return Seed{}, fmt.Errorf("cloudinit: invalid user name %q for OpenBSD", p.User)
+	}
+	if p.Password == "" {
+		return Seed{}, errors.New("cloudinit: OpenBSD seed without a password")
+	}
+	for f, v := range map[string]string{"instance id": p.InstanceID, "hostname": p.Hostname, "password": p.Password} {
+		if err := oneLine(f, v); err != nil {
+			return Seed{}, err
+		}
+	}
+	line := func(v string) []byte { return []byte(v + "\n") }
+	files := []File{
+		{"instance_id", line(p.InstanceID)},
+		{"hostname", line(p.Hostname)},
+		{"user", line(p.User)},
+		{"password", line(p.Password)},
+	}
+	if len(p.SSHKeys) > 0 {
+		var b strings.Builder
+		for _, k := range p.SSHKeys {
+			if err := oneLine("ssh key", k); err != nil {
+				return Seed{}, err
+			}
+			if k = strings.TrimSpace(k); k != "" {
+				b.WriteString(k + "\n")
+			}
+		}
+		files = append(files, File{"ssh_keys", []byte(b.String())})
+	}
+	if len(p.Packages) > 0 {
+		files = append(files, File{"packages", line(strings.Join(p.Packages, " "))})
+	}
+	if p.Script != "" {
+		files = append(files, File{"setup.sh", []byte(p.Script)})
+	}
+	return Seed{Label: OpenBSDLabel, Files: files}, nil
+}
+
 // netbios shortens a hostname to the 15 characters Windows allows.
 func netbios(h string) string {
 	h = strings.TrimRight(h, "-")
@@ -220,21 +346,28 @@ cscript.exe //B //Nologo "$env:SystemRoot\System32\slmgr.vbs" /ato
 	return Seed{MetaData: metaData(p), UserData: []byte(b.String())}
 }
 
-// ISO renders the seed as an ISO 9660 image with volume label "cidata".
+// ISO renders the seed as an ISO 9660 image (volume label "cidata" with
+// meta-data and user-data, or Label with Files).
 func (s Seed) ISO() ([]byte, error) {
 	w, err := iso9660.NewWriter()
 	if err != nil {
 		return nil, err
 	}
 	defer w.Cleanup()
-	if err := w.AddFile(bytes.NewReader(s.MetaData), "meta-data"); err != nil {
-		return nil, err
+	files, label := s.Files, s.Label
+	if len(files) == 0 {
+		files = []File{{"meta-data", s.MetaData}, {"user-data", s.UserData}}
 	}
-	if err := w.AddFile(bytes.NewReader(s.UserData), "user-data"); err != nil {
-		return nil, err
+	if label == "" {
+		label = "cidata"
+	}
+	for _, f := range files {
+		if err := w.AddFile(bytes.NewReader(f.Content), f.Name); err != nil {
+			return nil, err
+		}
 	}
 	var out bytes.Buffer
-	if err := w.WriteTo(&out, "cidata"); err != nil {
+	if err := w.WriteTo(&out, label); err != nil {
 		return nil, err
 	}
 	return out.Bytes(), nil

@@ -71,7 +71,7 @@ func TestConfigDecode(t *testing.T) {
 	if err := driver.DecodeConfig(n.Content[0], &cfg); err != nil {
 		t.Fatal(err)
 	}
-	cfg.defaults(driver.Env{DataDir: "/x"})
+	cfg.defaults(driver.Env{DataDir: "/x"}, false)
 	if cfg.Network != "tbnet" || cfg.StopTimeout.Seconds() != 30 || cfg.WindowsImage != "my/win" || cfg.LinuxImage != "qemux/qemu" || cfg.StorageDir != "/x/devices" {
 		t.Fatalf("%+v", cfg)
 	}
@@ -233,7 +233,7 @@ func TestLifecycle(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	img := filepath.Join(dir, "src.qcow2")
-	os.WriteFile(img, []byte("disk"), 0o600)
+	os.WriteFile(img, []byte("QFI\xfbdisk") /* qcow2 magic */, 0o600)
 	lic := &fakeLicenses{}
 	d := New(driver.Env{DataDir: dir, Images: fakeImages{img}, Licenses: lic}, Config{KVMDevice: img})
 	d.docker = dockerapi.NewWithHTTPClient(srv.URL, srv.Client())
@@ -286,7 +286,7 @@ func TestLifecycle(t *testing.T) {
 	if !strings.Contains(string(seeded), "secret-secret-secret") {
 		t.Error("seed missing password")
 	}
-	if b, _ := os.ReadFile(filepath.Join(dir, "devices", "d2", "boot.qcow2")); string(b) != "disk" {
+	if b, _ := os.ReadFile(filepath.Join(dir, "devices", "d2", "boot.qcow2")); string(b) != "QFI\xfbdisk" {
 		t.Error("boot disk not copied")
 	}
 	list, err := d.List(ctx)
@@ -392,5 +392,85 @@ func TestPlanOfflineGPU(t *testing.T) {
 	spec.Template.Family = "linux"
 	if _, err := d.plan(spec, "", ""); err == nil {
 		t.Error("unknown policy accepted")
+	}
+}
+
+func TestImageExtAndDetect(t *testing.T) {
+	for _, c := range []struct{ url, format, want string }{
+		{"https://x/debian.qcow2", "", ".qcow2"},
+		{"https://x/FreeBSD-15.2-BASIC-CLOUDINIT-ufs.qcow2.xz", "", ".qcow2"},
+		{"https://x/disk.raw.gz?x=1", "", ".img"},
+		{"https://x/kali-cloud-genericcloud-amd64.tar.xz", "", ".qcow2"}, // unknown: corrected after the fetch
+		{"https://x/kali.tar.xz", "raw", ".img"},
+		{"https://x/live.iso", "container", ".iso"},
+	} {
+		if got := imageExt(c.url, c.format); got != c.want {
+			t.Errorf("imageExt(%q, %q) = %q, want %q", c.url, c.format, got, c.want)
+		}
+	}
+	dir := t.TempDir()
+	write := func(name string, b []byte, at int64) string {
+		p := filepath.Join(dir, name)
+		f, _ := os.Create(p)
+		f.WriteAt(b, at)
+		f.Close()
+		return p
+	}
+	if got := detectExt(write("q", []byte("QFI\xfb\x00\x00\x00\x03"), 0)); got != ".qcow2" {
+		t.Error("qcow2:", got)
+	}
+	if got := detectExt(write("i", []byte("CD001"), 0x8001)); got != ".iso" {
+		t.Error("iso:", got)
+	}
+	if got := detectExt(write("r", []byte{0xeb, 0x63, 0x90}, 0)); got != ".img" {
+		t.Error("raw:", got)
+	}
+}
+
+func TestPlanBSDAndCPUMode(t *testing.T) {
+	d := New(driver.Env{DataDir: t.TempDir()}, Config{})
+	spec := &agentv1.DeviceSpec{DeviceId: "d3", Hostname: "obsd",
+		Template: &agentv1.TemplateSpec{Id: "openbsd-8-0", Family: "bsd", GuestProfile: "openbsd", DefaultUser: "tossbox",
+			Image:  &agentv1.ImageSpec{Url: "docker://qemux/qemu", Format: "container"},
+			Params: map[string]string{"docker_qemu.boot_image": "local:openbsd.qcow2", "cpu_mode": "host-model"}},
+		Resources: &agentv1.Resources{Vcpus: 1, RamMb: 1024, StorageGb: 16}}
+	p, err := d.plan(spec, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	args := envOf(p.Config.Env, "ARGUMENTS")
+	if !p.SeedISO || !strings.Contains(args, "media=cdrom") || !strings.Contains(args, "scsi-cd,bus=tbseedscsi.0,drive=tbseed") {
+		t.Errorf("openbsd seed not attached as CD: %q", args)
+	}
+	if got := envOf(p.Config.Env, "CPU_MODEL"); got != "qemu64" && got != "host" {
+		t.Errorf("CPU_MODEL %q", got)
+	}
+	spec.Template.Params["cpu_mode"] = "x; rm -rf /"
+	if _, err := d.plan(spec, "", ""); err == nil {
+		t.Error("expected invalid cpu_mode error")
+	}
+	if !slices.Contains(d.Capabilities(context.Background()).Families, "bsd") {
+		t.Error("bsd family not offered")
+	}
+
+	// A raw image behind an archive URL: the plan guesses qcow2, create
+	// switches to /boot.img after the download.
+	spec.Template.GuestProfile, spec.Template.Params = "cloud-init", map[string]string{"docker_qemu.boot_image": "https://x/kali.tar.xz"}
+	p, err = d.plan(spec, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(envOf(p.Config.Env, "ARGUMENTS"), "if=virtio") {
+		t.Error("cloud-init seed not attached")
+	}
+	p.setBootExt(d, ".img")
+	if !strings.HasSuffix(p.BootFile, "/boot.img") || !slices.Contains(p.Config.HostConfig.Binds, p.BootFile+":/boot.img") || p.BootImage.Format != "img" {
+		t.Errorf("setBootExt: %s %v", p.BootFile, p.Config.HostConfig.Binds)
+	}
+	// Later plans (resize, import) keep the extension of the existing disk.
+	os.MkdirAll(filepath.Dir(p.BootFile), 0o750)
+	os.WriteFile(p.BootFile, []byte("x"), 0o600)
+	if p, _ = d.plan(spec, "", ""); !strings.HasSuffix(p.BootFile, "/boot.img") {
+		t.Errorf("existing disk ignored: %s", p.BootFile)
 	}
 }

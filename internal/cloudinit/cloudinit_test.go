@@ -105,3 +105,113 @@ func TestLinuxFileTransfer(t *testing.T) {
 		}
 	}
 }
+
+func isoFiles(t *testing.T, iso []byte) (string, map[string]string) {
+	t.Helper()
+	img, err := iso9660.OpenImage(bytes.NewReader(iso))
+	if err != nil {
+		t.Fatal(err)
+	}
+	label, _ := img.Label()
+	root, _ := img.RootDir()
+	kids, _ := root.GetChildren()
+	files := map[string]string{}
+	for _, k := range kids {
+		b, _ := io.ReadAll(k.Reader())
+		files[k.Name()] = string(b)
+	}
+	return label, files
+}
+
+func TestFreeBSDSeed(t *testing.T) {
+	s, err := ForProfile("cloud-init", Params{Family: "bsd", InstanceID: "id1", Hostname: "fbsd", User: "tb", Password: "pw",
+		SSHKeys: []string{"ssh-ed25519 AAA x"}, Packages: []string{"git"}, Script: "echo hi\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		Users []struct {
+			Name, Shell, Sudo string
+			Keys              []string `yaml:"ssh_authorized_keys"`
+		}
+		Packages []string
+		Runcmd   []any
+		Pwauth   bool `yaml:"ssh_pwauth"`
+		Chpasswd struct {
+			Users []map[string]string
+		}
+	}
+	if err := yaml.Unmarshal(s.UserData, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Users) != 1 || cfg.Users[0].Shell != "/bin/sh" || cfg.Users[0].Sudo != "ALL=(ALL) NOPASSWD:ALL" || len(cfg.Users[0].Keys) != 1 {
+		t.Fatalf("users %+v", cfg.Users)
+	}
+	if strings.Join(cfg.Packages, " ") != "sudo rsync qemu-guest-agent git" || !cfg.Pwauth {
+		t.Fatalf("packages %v", cfg.Packages)
+	}
+	if c := cfg.Chpasswd.Users; len(c) != 1 || c[0]["password"] != "pw" || c[0]["type"] != "text" {
+		t.Fatalf("chpasswd %v", c)
+	}
+	var cmds []string
+	for _, c := range cfg.Runcmd {
+		str, ok := c.(string)
+		if !ok {
+			t.Fatalf("runcmd entries must be strings for nuageinit: %#v", c)
+		}
+		cmds = append(cmds, str)
+	}
+	all := strings.Join(cmds, "\n")
+	for _, want := range []string{"sysrc sshd_enable=YES; service sshd restart", "service qemu-guest-agent start", "/bin/sh /root/tossbox-setup.sh"} {
+		if !strings.Contains(all, want) {
+			t.Errorf("runcmd lacks %q: %v", want, cmds)
+		}
+	}
+	if strings.Contains(string(s.UserData), "bash") || strings.Contains(string(s.UserData), "systemctl") {
+		t.Errorf("Linux-isms in BSD seed:\n%s", s.UserData)
+	}
+}
+
+func TestOpenBSDSeed(t *testing.T) {
+	s, err := ForProfile("openbsd", Params{InstanceID: "dev-1", Hostname: "obsd", User: "tossbox", Password: "p w'$x",
+		SSHKeys: []string{"ssh-ed25519 AAA a", "ssh-rsa BBB b"}, Packages: []string{"git", "vim--no_x11"}, Script: "echo hi\n"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iso, err := s.ISO()
+	if err != nil {
+		t.Fatal(err)
+	}
+	label, files := isoFiles(t, iso)
+	if !strings.EqualFold(label, "tbseed") {
+		t.Fatalf("label %q", label)
+	}
+	want := map[string]string{
+		"instance_id": "dev-1\n", "hostname": "obsd\n", "user": "tossbox\n", "password": "p w'$x\n",
+		"ssh_keys": "ssh-ed25519 AAA a\nssh-rsa BBB b\n", "packages": "git vim--no_x11\n", "setup.sh": "echo hi\n",
+	}
+	if len(files) != len(want) {
+		t.Fatalf("files %v", files)
+	}
+	for n, c := range want {
+		if files[n] != c {
+			t.Errorf("%s = %q, want %q", n, files[n], c)
+		}
+	}
+	// Optional files are left out.
+	s, _ = OpenBSD(Params{InstanceID: "i", Hostname: "h", User: "u", Password: "p"})
+	if len(s.Files) != 4 {
+		t.Errorf("files %v", s.Files)
+	}
+	for _, p := range []Params{
+		{InstanceID: "i", Hostname: "h", User: "u", Password: "a\nb"},
+		{InstanceID: "i", Hostname: "h\nx", User: "u", Password: "p"},
+		{InstanceID: "i", Hostname: "h", User: "u;rm", Password: "p"},
+		{InstanceID: "i", Hostname: "h", User: "u", Password: "p", SSHKeys: []string{"k\nl"}},
+		{InstanceID: "i", Hostname: "h", User: "u"},
+	} {
+		if _, err := OpenBSD(p); err == nil {
+			t.Errorf("expected error for %+v", p)
+		}
+	}
+}

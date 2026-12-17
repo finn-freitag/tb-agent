@@ -78,13 +78,17 @@ Requirements on the host: libvirt with QEMU/KVM, a libvirt network (default `def
 **Storage:** everything is created through the libvirt API in the configured storage pool. The agent needs no filesystem access to the pool, which keeps it container friendly:
 - `tb-base-<hash>.img`: base image, uploaded once per template image and shared as the qcow2 backing file.
 - `tb-<device>.qcow2`: the device's linked-clone overlay, sized to the requested storage.
-- `tb-<device>-cidata.iso`: NoCloud seed for cloud-init (Linux) or cloudbase-init (Windows).
+- `tb-<device>-cidata.iso`: seed ISO: NoCloud for cloud-init (Linux, FreeBSD) or cloudbase-init (Windows), `tbseed` for OpenBSD.
 
 **Domains** are named `tb-<device id>` and carry a `<tossbox:device>` metadata element. Only such domains are ever touched; other VMs on the host are left alone. Destroying a device removes the domain, its overlay, seed ISO, NVRAM and TPM state. Base images stay cached in the pool; delete unused `tb-base-*` volumes manually if needed.
 
 **Guests:**
 - **Linux** (`cloud-init`): hostname, the template's default user with the generated password and passwordless sudo, your SSH keys, password SSH login, qemu-guest-agent.
+- **FreeBSD** (`cloud-init`, family `bsd`): the official `BASIC-CLOUDINIT` images read the NoCloud seed with nuageinit from the base system. The seed is FreeBSD flavoured: user with `/bin/sh` in `wheel`, `sudo` (NOPASSWD), `rsync` and `qemu-guest-agent` installed with `pkg`, sshd and the guest agent enabled with `sysrc`, `cloudinit.script` run with `/bin/sh`.
+- **OpenBSD** (`openbsd`): image built with `packer/openbsd` from tb-templates. The seed is an ISO 9660 CD labeled `tbseed` with plain files (`instance_id`, `hostname`, `user`, `password`, optional `ssh_keys`, `packages`, `setup.sh`), applied by `tossbox-firstboot` in the image (format: tb-templates `docs/FORMAT.md`).
 - **Windows** (`cloudbase-init`): the golden image (built with Packer from [tb-templates](https://github.com/finn-freitag/tb-templates)) must contain cloudbase-init, VirtIO drivers and OpenSSH. The seed sets the user and password, enables RDP with NLA and OpenSSH, and installs and activates the product key from the chosen license option. Windows VMs get UEFI with Secure Boot (libvirt firmware auto-selection, or explicit `windows.loader`/`nvram_template`) and a TPM 2.0 (swtpm), both configurable.
+
+**CPU model:** `cpu_mode` (node config, default `host-passthrough`) or the template param `cpu_mode`: `host-passthrough`, `host-model`, `maximum`, or a QEMU CPU model name (e.g. `qemu64`, rendered as `<cpu mode='custom'>`). OpenBSD's kernel hangs with `host-passthrough` on some nested-KVM hosts.
 
 **CPU cap:** `cpu_cap_percent` (share of the whole host) becomes a cgroup `global_quota` on the domain.
 
@@ -190,7 +194,7 @@ internal/driver       driver interface + registry; one package per driver
 internal/images       image download cache (https, local:, artifact:)
 internal/artifact     artifact tar format, safe extraction, Artifacts transfer client
 internal/licenses     Windows license key leasing
-internal/cloudinit    NoCloud seed ISOs (cloud-init / cloudbase-init)
+internal/cloudinit    seed ISOs (cloud-init incl. FreeBSD nuageinit / cloudbase-init / openbsd tbseed)
 internal/hostinfo     host CPU/RAM/storage
 deploy/               systemd unit, launchd plist
 ```

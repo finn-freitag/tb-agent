@@ -6,6 +6,7 @@ import (
 
 	"encoding/xml"
 	golibvirt "github.com/digitalocean/go-libvirt"
+	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"strings"
 	"testing"
@@ -215,5 +216,32 @@ func TestMetaFromDomain(t *testing.T) {
 	}
 	if p, f := parseBacking(`<volume><backingStore><path>/pool/tb-base-x.img</path><format type='qcow2'/></backingStore></volume>`); p != "/pool/tb-base-x.img" || f != "qcow2" {
 		t.Fatal(p, f)
+	}
+}
+
+func TestCPUModeParam(t *testing.T) {
+	d, err := New(driver.Env{}, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !contains(d.cfg.Families, "bsd") {
+		t.Errorf("bsd not in default families %v", d.cfg.Families)
+	}
+	spec := &agentv1.DeviceSpec{DeviceId: "d1", Hostname: "h", Template: &agentv1.TemplateSpec{Family: "bsd", Params: map[string]string{}},
+		Resources: &agentv1.Resources{Vcpus: 1, RamMb: 512}}
+	host := &hostSetup{network: "default"}
+	for _, c := range []struct{ param, want string }{
+		{"", "<cpu mode='host-passthrough'/>"},
+		{"host-model", "<cpu mode='host-model'/>"},
+		{"qemu64", "<model fallback='allow'>qemu64</model>"},
+	} {
+		spec.Template.Params["cpu_mode"] = c.param
+		out, err := renderDomain(d.domainParams(spec, host, "/x.qcow2", ""))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, c.want) {
+			t.Errorf("cpu_mode %q: missing %q", c.param, c.want)
+		}
 	}
 }

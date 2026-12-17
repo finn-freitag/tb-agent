@@ -3,7 +3,7 @@
 Runs one Docker container per VM, with QEMU inside the container:
 
 - **Windows:** [dockur/windows](https://github.com/dockur/windows) (`dockurr/windows`)
-- **Linux and other disk images:** [qemus/qemu](https://github.com/qemus/qemu) (`qemux/qemu`)
+- **Linux, BSD and other disk images:** [qemus/qemu](https://github.com/qemus/qemu) (`qemux/qemu`, `qemux/qemu-arm` on arm64 nodes)
 
 Status: tested on a real Docker 29 host (Ubuntu 26.04): Debian, Fedora and Windows 11 (dockurr) guests.
 
@@ -24,7 +24,7 @@ drivers:
     host_storage_dir: ""            # storage_dir as seen by the Docker daemon
     prepared_dir: /var/lib/tb-agent/docker-qemu/prepared
     windows_image: dockurr/windows
-    linux_image: qemux/qemu
+    linux_image: qemux/qemu         # default qemux/qemu-arm on arm64 nodes (templates name the image anyway)
     stop_timeout: 120s
 ```
 
@@ -54,11 +54,17 @@ Both images NAT the guest behind the container IP and forward every port except 
 | `docker_qemu.version` | dockur `VERSION` (e.g. `11`, `2025`, or an ISO URL) |
 | `docker_qemu.edition`, `docker_qemu.language` | dockur `EDITION`, `LANGUAGE` |
 | `docker_qemu.prepared_storage` | `local:<dir>` (relative to `prepared_dir`): a copy of a fully installed dockur `/storage` directory, copied per device to skip the 10–20 min install. **Limitation:** the account and password are the ones from when the snapshot was made; the generated password is not applied. |
-| `docker_qemu.boot_image` | Linux: `https://` cloud image (qcow2/img) fetched through the agent's image cache, copied per device and mounted as `/boot.<ext>`. Defaults to the template image URL if that is not `docker://`. |
+| `docker_qemu.boot_image` | Linux/BSD: `https://` or `local:` disk image fetched through the agent's image cache (archives such as `.qcow2.xz` or `.tar.xz` are unpacked), copied per device and mounted as `/boot.<ext>`. The extension comes from the unpacked file's content: `.qcow2` (qcow2 magic), `.iso` (ISO 9660) or `.img` (raw, e.g. Kali's `disk.raw`). Defaults to the template image URL if that is not `docker://`. |
 | `docker_qemu.boot_image_sha256` | optional checksum for the boot image |
+| `cpu_mode` | `CPU_MODEL` (not for Windows): `host-passthrough` → `host`, `maximum` → `max`, `host-model` → `qemu64` on x86_64 (QEMU has no host-model outside libvirt; `host` on arm64), anything else is passed as a QEMU model name |
 | `docker_qemu.boot` | qemux built-in OS name (e.g. `ubuntu`), used when there is no boot image. No provisioning happens in this case. |
 
-Linux provisioning uses the shared `internal/cloudinit` NoCloud seed. It is written to `<dir>/seed.iso` and attached via `ARGUMENTS=-drive file=/seed.iso,format=raw,if=virtio,readonly=on`. The boot disk is grown with `qemu-img resize` when `qemu-img` is installed in the agent's environment; otherwise it keeps the cloud image's size.
+Provisioning uses the shared `internal/cloudinit` seeds, written to `<dir>/seed.iso`:
+
+- `cloud-init` (Linux, and FreeBSD/nuageinit for family `bsd`): NoCloud seed attached via `ARGUMENTS=-drive file=/seed.iso,format=raw,if=virtio,readonly=on`.
+- `openbsd`: `tbseed` ISO attached as a CD-ROM (`tossbox-firstboot` looks at `cd0`/`cd1`) on its own virtio-scsi controller: `-device virtio-scsi-pci,id=tbseedscsi -drive file=/seed.iso,if=none,id=tbseed,format=raw,media=cdrom,readonly=on -device scsi-cd,bus=tbseedscsi.0,drive=tbseed`.
+
+Families: `windows`, `linux`, `bsd`. **arm64 nodes:** templates name `docker://qemux/qemu-arm`; the same `/boot.<ext>`, `ARGUMENTS` and seed are used, VirGL (`GPU=Y`) is not offered (qemu-arm has none). The boot disk is grown with `qemu-img resize` when `qemu-img` is installed in the agent's environment; otherwise it keeps the cloud image's size.
 
 ## Backups, artifacts, images, resize
 

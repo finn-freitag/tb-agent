@@ -69,6 +69,16 @@ func (p domainParams) Bus() string {
 	return p.DiskBus
 }
 
+// CPUModel is the named QEMU CPU model when CPUMode is none of libvirt's
+// generic modes (e.g. "qemu64"), "" otherwise.
+func (p domainParams) CPUModel() string {
+	switch p.CPUMode {
+	case "", "host-passthrough", "host-model", "maximum":
+		return ""
+	}
+	return p.CPUMode
+}
+
 func (p domainParams) CurrentVCPUs() int32 { return p.VCPUs }
 func (p domainParams) VCPUMax() int32      { return max(p.MaxVCPUs, p.VCPUs) }
 func (p domainParams) MemoryMax() int64    { return max(p.MaxMemoryMB, p.MemoryMB) }
@@ -169,7 +179,13 @@ var domainTmpl = template.Must(template.New("domain").Funcs(template.FuncMap{"x"
 {{- else}}
   <clock offset='utc'/>
 {{- end}}
+{{- if .CPUModel}}
+  <cpu mode='custom' match='exact' check='none'>
+    <model fallback='allow'>{{x .CPUModel}}</model>
+  </cpu>
+{{- else}}
   <cpu mode='{{x .CPUMode}}'/>
+{{- end}}
   <on_poweroff>destroy</on_poweroff>
   <on_reboot>restart</on_reboot>
   <on_crash>destroy</on_crash>
