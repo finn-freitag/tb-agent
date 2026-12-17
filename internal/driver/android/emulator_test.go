@@ -6,7 +6,9 @@ import (
 	"io"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -368,5 +370,20 @@ func TestEmulatorEnsureValidatesIDFirst(t *testing.T) {
 		if err := d.Ensure(context.Background(), s, func(agentv1.DeviceState, string) {}); err == nil {
 			t.Errorf("id %q accepted", id)
 		}
+	}
+}
+
+// A reaped process must read as stopped even though the pid file remains
+// (the process can vanish between the signal check and the /proc read).
+func TestEmulatorRunningAfterExit(t *testing.T) {
+	_, e := newTestEmulator(t, EmulatorConfig{})
+	cmd := exec.Command("/bin/sh", "-c", "exit 0", "x", "-avd", "tb-a1")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(e.dir("a1"), 0o755)
+	os.WriteFile(filepath.Join(e.dir("a1"), "emulator.pid"), []byte(strconv.Itoa(cmd.Process.Pid)), 0o640)
+	if e.running("a1") {
+		t.Fatal("exited process reported as running")
 	}
 }

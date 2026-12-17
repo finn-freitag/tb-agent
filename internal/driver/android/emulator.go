@@ -438,8 +438,14 @@ func (e *emulator) running(id string) bool {
 		return false
 	}
 	// Guard against pid reuse (Linux; elsewhere the signal check must do).
-	if b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p)); err == nil {
+	b, err := os.ReadFile(fmt.Sprintf("/proc/%d/cmdline", p))
+	if err == nil {
 		return strings.Contains(string(b), "\x00"+avdName(id)+"\x00")
+	}
+	// The process may have exited and been reaped between the signal check
+	// and the read: with a usable /proc that means "gone", not "unknown".
+	if _, perr := os.Stat("/proc/self/cmdline"); perr == nil {
+		return false
 	}
 	return true
 }
