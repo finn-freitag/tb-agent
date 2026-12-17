@@ -20,7 +20,7 @@ func TestBackupArtifactRoundTripAndResize(t *testing.T) {
 	defer srv.Close()
 	dir := t.TempDir()
 	img := filepath.Join(dir, "src.qcow2")
-	os.WriteFile(img, []byte("disk"), 0o600)
+	os.WriteFile(img, []byte("QFI\xfbdisk") /* qcow2 magic */, 0o600)
 	d := New(driver.Env{DataDir: dir, Images: fakeImages{img}, Licenses: &fakeLicenses{}}, Config{KVMDevice: img})
 	d.docker = dockerapi.NewWithHTTPClient(srv.URL, srv.Client())
 	d.seedISO = func(ctx context.Context, path string, seed cloudinit.Seed) error {

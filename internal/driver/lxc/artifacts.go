@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 	"google.golang.org/protobuf/proto"
@@ -27,7 +28,8 @@ var (
 // Backup artifacts of lxc devices are Incus instance backups: the backup's
 // snapshot (tb-backup-<id>) is copied into a temporary instance, which is
 // exported with "instance_only" and no compression (the artifact is zstd
-// compressed as a whole):
+// compressed as a whole; VM exports are gzip compressed, their raw disks
+// would be written out at full size otherwise):
 //
 //	data/instance.tar   Incus backup tarball (backup/index.yaml, container/ or virtual-machine.img ...)
 //	data/meta.json      {"type": "container" | "virtual-machine"}
@@ -53,7 +55,7 @@ func (d *Driver) BackupArtifactsSupported() bool { return true }
 // ArtifactBackend implements driver.ArtifactBackuper: containers and VMs
 // can't be restored into each other.
 func (d *Driver) ArtifactBackend(spec *agentv1.DeviceSpec) string {
-	if spec.GetTemplate().GetParams()["lxc.type"] == "virtual-machine" {
+	if d.vm || spec.GetTemplate().GetParams()["lxc.type"] == "virtual-machine" {
 		return "virtual-machine"
 	}
 	return "container"
@@ -68,17 +70,7 @@ func (d *Driver) ExportBackup(ctx context.Context, spec *agentv1.DeviceSpec, b d
 	_ = d.deleteInstance(ctx, tmp)
 	defer func() { _ = d.deleteInstance(context.WithoutCancel(ctx), tmp) }()
 	progress("Copying snapshot")
-	r, err := d.incus.do(ctx, http.MethodPost, "/1.0/instances", nil, map[string]any{
-		"name": tmp, "type": d.ArtifactBackend(spec),
-		"source": map[string]any{"type": "copy", "source": iname + "/" + snapshotName(b.ID), "instance_only": true},
-	})
-	if err != nil {
-		if errors.Is(err, errNotFound) {
-			return nil, errors.New("lxc: the backup's snapshot no longer exists")
-		}
-		return nil, err
-	}
-	if err := d.incus.wait(ctx, r); err != nil {
+	if err := d.copySnapshot(ctx, spec, iname, snapshotName(b.ID), tmp); err != nil {
 		return nil, err
 	}
 	out := filepath.Join(staging, "data")
@@ -99,12 +91,34 @@ func (d *Driver) ExportBackup(ctx context.Context, spec *agentv1.DeviceSpec, b d
 	return exp, nil
 }
 
+// copySnapshot copies a snapshot of an instance into a new (stopped)
+// instance tmp.
+func (d *Driver) copySnapshot(ctx context.Context, spec *agentv1.DeviceSpec, iname, snap, tmp string) error {
+	r, err := d.incus.do(ctx, http.MethodPost, "/1.0/instances", nil, map[string]any{
+		"name": tmp, "type": d.ArtifactBackend(spec),
+		"source": map[string]any{"type": "copy", "source": iname + "/" + snap, "instance_only": true},
+	})
+	if err != nil {
+		if errors.Is(err, errNotFound) {
+			return errors.New("lxc: the snapshot no longer exists")
+		}
+		return err
+	}
+	return d.incus.wait(ctx, r)
+}
+
 // exportInstance creates an Incus backup of an instance and downloads it.
 func (d *Driver) exportInstance(ctx context.Context, iname, dst string, progress func(string)) error {
 	progress("Exporting")
 	base := "/1.0/instances/" + url.PathEscape(iname) + "/backups"
+	compression := "none"
+	if d.vm {
+		// A VM's disk is a raw image that is mostly zeros: an uncompressed
+		// export would need the full virtual size on disk.
+		compression = "gzip"
+	}
 	r, err := d.incus.do(ctx, http.MethodPost, base, nil, map[string]any{
-		"name": "tb-export", "instance_only": true, "optimized_storage": false, "compression_algorithm": "none",
+		"name": "tb-export", "instance_only": true, "optimized_storage": false, "compression_algorithm": compression,
 	})
 	if err != nil {
 		return err
@@ -215,6 +229,8 @@ func (d *Driver) adoptInstance(ctx context.Context, spec *agentv1.DeviceSpec, in
 			// New MAC addresses for the new device.
 		case strings.HasPrefix(k, "volatile."), strings.HasPrefix(k, "image."):
 			cfg[k] = v
+		case k == "security.secureboot":
+			cfg[k] = v // a property of the guest's boot chain, not of the spec
 		}
 	}
 	for k, v := range body.Config {
@@ -230,6 +246,15 @@ func (d *Driver) adoptInstance(ctx context.Context, spec *agentv1.DeviceSpec, in
 		cfg["cloud-init.user-data"] = old
 	}
 	devices := body.Devices
+	if _, plain := inst.Devices[seedDevice]; plain && d.vm {
+		// A plain cloud image keeps its network config bound to the old
+		// MAC address and has no agent to fix it: hand it a seed with a new
+		// instance id, so cloud-init configures the guest again.
+		if err := d.writeSeedID(spec, fmt.Sprintf("%s-r%d", spec.DeviceId, time.Now().Unix())); err != nil {
+			return err
+		}
+		devices[seedDevice] = map[string]string{"type": "disk", "source": d.seedPath(spec.DeviceId)}
+	}
 	nics, err := d.nics(ctx, spec, true)
 	if err != nil {
 		return err
@@ -297,6 +322,10 @@ func (d *Driver) nics(ctx context.Context, spec *agentv1.DeviceSpec, final bool)
 // ResizeCapabilities implements driver.Resizer: Incus applies limits and
 // the root disk size to running instances.
 func (d *Driver) ResizeCapabilities() *agentv1.ResizeCapabilities {
+	if d.vm {
+		// VMs pick up new limits and a larger root disk on the next boot.
+		return &agentv1.ResizeCapabilities{CpuRam: true, Disk: true}
+	}
 	return &agentv1.ResizeCapabilities{CpuRam: true, CpuRamLive: true, Disk: true, DiskLive: true}
 }
 
@@ -400,25 +429,43 @@ func (d *Driver) ImageCaptureSupported() bool { return true }
 // again. Offline generalization (machine-id, SSH host keys) is not done.
 func (d *Driver) CaptureImage(ctx context.Context, spec *agentv1.DeviceSpec, c driver.ImageCapture, progress func(string)) (*driver.CapturedImage, error) {
 	iname := driver.DomainName(spec.DeviceId)
-	src := map[string]any{"type": "instance", "name": iname}
-	if c.Backup != nil {
-		src = map[string]any{"type": "snapshot", "name": iname + "/" + snapshotName(c.Backup.ID)}
-	} else if inst, err := d.incus.get(ctx, iname); err == nil && strings.EqualFold(inst.Status, "Running") {
-		// Publishing needs a stopped instance: publish a fresh snapshot.
-		snap := "tb-capture-" + c.ID
-		progress("Taking snapshot")
-		if err := d.snapshot(ctx, iname, snap); err != nil {
+	// Publish the instance itself when it is stopped, else a copy of the
+	// backup's snapshot or of a fresh snapshot. (Publishing a snapshot
+	// directly leaves a read-only mount of it behind on dir pools, which
+	// blocks deleting the snapshot and the instance.)
+	publish := iname
+	snap := ""
+	switch {
+	case c.Backup != nil:
+		snap = snapshotName(c.Backup.ID)
+	default:
+		inst, err := d.incus.get(ctx, iname)
+		if err != nil {
 			return nil, err
 		}
-		defer func() {
-			if r, err := d.incus.do(context.WithoutCancel(ctx), http.MethodDelete, "/1.0/instances/"+url.PathEscape(iname)+"/snapshots/"+url.PathEscape(snap), nil, nil); err == nil {
-				_ = d.incus.wait(context.WithoutCancel(ctx), r)
+		if strings.EqualFold(inst.Status, "Running") || strings.EqualFold(inst.Status, "Frozen") {
+			snap = "tb-capture-" + c.ID
+			progress("Taking snapshot")
+			if err := d.snapshot(ctx, iname, snap); err != nil {
+				return nil, err
 			}
-		}()
-		src = map[string]any{"type": "snapshot", "name": iname + "/" + snap}
-	} else if err != nil {
-		return nil, err
+			defer func() {
+				if r, err := d.incus.do(context.WithoutCancel(ctx), http.MethodDelete, "/1.0/instances/"+url.PathEscape(iname)+"/snapshots/"+url.PathEscape(snap), nil, nil); err == nil {
+					_ = d.incus.wait(context.WithoutCancel(ctx), r)
+				}
+			}()
+		}
 	}
+	if snap != "" {
+		publish = xferName(spec.DeviceId)
+		_ = d.deleteInstance(ctx, publish)
+		defer func() { _ = d.deleteInstance(context.WithoutCancel(ctx), publish) }()
+		progress("Copying snapshot")
+		if err := d.copySnapshot(ctx, spec, iname, snap, publish); err != nil {
+			return nil, err
+		}
+	}
+	src := map[string]any{"type": "instance", "name": publish}
 	progress("Publishing image")
 	r, err := d.incus.do(ctx, http.MethodPost, "/1.0/images", nil, map[string]any{
 		"source": src, "compression_algorithm": "none", "public": false,

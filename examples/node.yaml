@@ -44,7 +44,8 @@ drivers:
     network: default        # libvirt network (or set bridge: br0)
     # isolate_ports: true   # default: VMs on the network can't reach each other
     storage_pool: default   # all device disks are created in this pool
-    families: [linux, windows, chromeos]
+    families: [linux, bsd, windows, chromeos]
+    # cpu_mode: host-passthrough   # or host-model, maximum, a QEMU model; templates override it (param cpu_mode)
     # gpu: virgl            # GPU for VMs that ask for one: virgl (shared 3D, Linux/ChromeOS) or sriov
     # offline_network: tossbox-offline   # "offline" policy network (created automatically)
     # vnc_listen: 127.0.0.1
@@ -67,6 +68,7 @@ drivers:
   # Other drivers (see README):
   # docker-qemu: {}
   # lxc: {}
+  # incus-vm: {}          # Incus VMs, same Incus daemon and config keys as lxc
   # android: {}
   # orchard: {}
   # usb-phone: {}

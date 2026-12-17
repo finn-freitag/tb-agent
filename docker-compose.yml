@@ -22,7 +22,7 @@ services:
       - /var/lib/libvirt/swtpm:/var/lib/libvirt/swtpm
       # docker-qemu / android (redroid) drivers: the host's Docker daemon.
       # - /var/run/docker.sock:/var/run/docker.sock
-      # lxc driver: the host's Incus daemon.
+      # lxc / incus-vm drivers: the host's Incus daemon.
       # - /var/lib/incus/unix.socket:/var/lib/incus/unix.socket
       # usb-phone driver: USB devices (also set privileged: true below).
       # - /dev/bus/usb:/dev/bus/usb

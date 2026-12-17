@@ -68,11 +68,13 @@ type Config struct {
 	GPU string `yaml:"gpu"`
 	// StoragePool holds all device disks (default "default").
 	StoragePool string `yaml:"storage_pool"`
-	// Families this node offers (default [linux, windows, chromeos]).
+	// Families this node offers (default [linux, bsd, windows, chromeos]).
 	Families []string `yaml:"families"`
 	// Machine is the QEMU machine type (default q35 on x86_64, virt on arm64).
 	Machine string `yaml:"machine"`
-	CPUMode string `yaml:"cpu_mode"` // default host-passthrough
+	// CPUMode: host-passthrough (default), host-model, maximum or a QEMU
+	// CPU model name; templates override it with the param cpu_mode.
+	CPUMode string `yaml:"cpu_mode"`
 	// VNCListen is where the VNC console of each VM listens on the host
 	// (default 127.0.0.1); the agent forwards the vnc service there.
 	VNCListen string        `yaml:"vnc_listen"`
@@ -156,7 +158,7 @@ func New(env driver.Env, c Config) (*Driver, error) {
 		c.StoragePool = "default"
 	}
 	if len(c.Families) == 0 {
-		c.Families = []string{"linux", "windows", "chromeos"}
+		c.Families = []string{"linux", "bsd", "windows", "chromeos"}
 	}
 	arch := guestArch()
 	if c.Machine == "" {
@@ -525,6 +527,7 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	if tpl.GetGuestProfile() != "none" { // "none": the guest isn't provisioned (e.g. ChromeOS)
 		seed, err := cloudinit.ForProfile(tpl.GetGuestProfile(), cloudinit.Params{
 			InstanceID: spec.DeviceId,
+			Family:     family,
 			Hostname:   spec.Hostname,
 			User:       tpl.GetDefaultUser(),
 			Password:   password,
@@ -641,6 +644,9 @@ func (d *Driver) domainParams(spec *agentv1.DeviceSpec, host *hostSetup, diskPat
 	}
 	if v := tpl.GetParams()["net_model"]; v != "" {
 		p.NetModel = v
+	}
+	if v := tpl.GetParams()["cpu_mode"]; v != "" {
+		p.CPUMode = v
 	}
 	return p
 }

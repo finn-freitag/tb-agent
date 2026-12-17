@@ -18,6 +18,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -26,6 +27,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/dockerapi"
 	"github.com/finn-freitag/tb-agent/internal/driver"
+	"github.com/finn-freitag/tb-agent/internal/hostinfo"
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 	"gopkg.in/yaml.v3"
 )
@@ -71,7 +73,7 @@ type Config struct {
 	KVMDevice string `yaml:"kvm_device"`
 }
 
-func (c *Config) defaults(env driver.Env) {
+func (c *Config) defaults(env driver.Env, arm bool) {
 	if c.Socket == "" {
 		c.Socket = dockerapi.DefaultSocket
 	}
@@ -95,6 +97,9 @@ func (c *Config) defaults(env driver.Env) {
 	}
 	if c.LinuxImage == "" {
 		c.LinuxImage = "qemux/qemu"
+		if arm {
+			c.LinuxImage = "qemux/qemu-arm"
+		}
 	}
 	if c.StopTimeout == 0 {
 		c.StopTimeout = 120 * time.Second
@@ -113,6 +118,9 @@ type Driver struct {
 	// seedISO builds a NoCloud seed ISO (overridable in tests).
 	seedISO SeedBuilder
 
+	// arm: the node is arm64 (qemux/qemu-arm, no VirGL).
+	arm bool
+
 	mu       sync.Mutex
 	messages map[string]string // last provisioning message per device
 }
@@ -129,8 +137,9 @@ func init() {
 
 // New creates the driver.
 func New(env driver.Env, cfg Config) *Driver {
-	cfg.defaults(env)
-	return &Driver{cfg: cfg, env: env, docker: dockerapi.New(cfg.Socket), seedISO: writeSeedISO, messages: map[string]string{}}
+	arm := hostinfo.Arch() == "arm64"
+	cfg.defaults(env, arm)
+	return &Driver{cfg: cfg, env: env, docker: dockerapi.New(cfg.Socket), seedISO: writeSeedISO, messages: map[string]string{}, arm: arm}
 }
 
 // Name implements driver.Driver.
@@ -140,7 +149,7 @@ func (d *Driver) Name() string { return name }
 func (d *Driver) Capabilities(ctx context.Context) *agentv1.DriverCapabilities {
 	caps := &agentv1.DriverCapabilities{
 		Name:     name,
-		Families: []string{"windows", "linux"},
+		Families: []string{"windows", "linux", "bsd"},
 		Services: []string{"ssh", "rdp", "vnc", "http", "https"},
 		Healthy:  true,
 
@@ -174,7 +183,8 @@ func (d *Driver) gpuMode() string {
 	switch {
 	case (d.cfg.GPU == "auto" || d.cfg.GPU == "sriov") && vfs:
 		return "sriov"
-	case (d.cfg.GPU == "auto" || d.cfg.GPU == "render") && rn:
+	case (d.cfg.GPU == "auto" || d.cfg.GPU == "render") && rn && !d.arm:
+		// qemux/qemu-arm has no VirGL (GPU=Y) support.
 		return "render"
 	}
 	return ""
@@ -254,7 +264,7 @@ type containerPlan struct {
 	// Files to prepare in the device dir before creating the container.
 	BootImage       *agentv1.ImageSpec // Linux: downloaded and copied to <dir>/boot.<ext>
 	BootFile        string
-	SeedISO         bool   // Linux: build <dir>/seed.iso
+	SeedISO         bool   // Linux/BSD: build <dir>/seed.iso for the guest profile
 	PreparedStorage string // Windows: copy this prepared dir into <dir>/storage
 }
 
@@ -331,14 +341,31 @@ func (d *Driver) plan(spec *agentv1.DeviceSpec, productKey, vf string) (*contain
 				return nil, errors.New("docker-qemu: template has no boot image (param docker_qemu.boot_image)")
 			}
 		} else {
-			ext := imageExt(bootURL, tpl.GetImage().GetFormat())
+			// The device's boot disk keeps the extension it was created
+			// with (detected from the fetched file, see create).
+			ext := ""
+			if f := bootFile(dir); f != "" {
+				ext = filepath.Ext(f)
+			} else {
+				ext = imageExt(bootURL, tpl.GetImage().GetFormat())
+			}
 			p.BootImage = &agentv1.ImageSpec{Url: bootURL, Format: strings.TrimPrefix(ext, "."), Sha256: params["docker_qemu.boot_image_sha256"]}
 			p.BootFile = filepath.Join(dir, "boot"+ext)
 			binds = append(binds, d.hostPath(p.BootFile)+":/boot"+ext)
-			if tpl.GetGuestProfile() == "cloud-init" {
+			switch tpl.GetGuestProfile() {
+			case "cloud-init":
 				p.SeedISO = true
 				binds = append(binds, d.hostPath(filepath.Join(dir, "seed.iso"))+":/seed.iso:ro")
 				qemuArgs = append(qemuArgs, "-drive file=/seed.iso,format=raw,if=virtio,readonly=on")
+			case "openbsd":
+				// tossbox-firstboot looks for the seed on a CD (cd0/cd1):
+				// a SCSI CD-ROM on its own virtio-scsi controller (works on
+				// q35 and on the ARM virt machine).
+				p.SeedISO = true
+				binds = append(binds, d.hostPath(filepath.Join(dir, "seed.iso"))+":/seed.iso:ro")
+				qemuArgs = append(qemuArgs, "-device virtio-scsi-pci,id=tbseedscsi",
+					"-drive file=/seed.iso,if=none,id=tbseed,format=raw,media=cdrom,readonly=on",
+					"-device scsi-cd,bus=tbseedscsi.0,drive=tbseed")
 			}
 		}
 	}
@@ -395,6 +422,13 @@ func (d *Driver) plan(spec *agentv1.DeviceSpec, productKey, vf string) (*contain
 			hc.Devices = append(hc.Devices, dockerapi.DeviceMapping{PathOnHost: "/dev/dri", PathInContainer: "/dev/dri", CgroupPermissions: "rwm"})
 			env = append(env, "GPU=Y")
 		}
+	}
+	if v := params["cpu_mode"]; v != "" && tpl.GetFamily() != "windows" {
+		model, err := cpuModel(v)
+		if err != nil {
+			return nil, err
+		}
+		env = append(env, "CPU_MODEL="+model)
 	}
 	if len(qemuArgs) > 0 {
 		env = append(env, "ARGUMENTS="+strings.Join(qemuArgs, " "))
@@ -483,6 +517,11 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		if err != nil {
 			return err
 		}
+		// The URL doesn't always tell the format (e.g. a .tar.xz with a
+		// raw disk inside): qemux picks the format by /boot.<ext>.
+		if ext := detectExt(src); ext != "" {
+			p.setBootExt(d, ext)
+		}
 		report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Creating disk")
 		if err := copyFile(src, p.BootFile); err != nil {
 			return err
@@ -495,10 +534,11 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		if info, ok := d.env.GPU.(gpuInfo); ok && vf != "" && info.IntelVendor(vf) {
 			probe = info.DeviceID(vf) // xe needs force_probe on some platforms
 		}
-		seed, err := cloudinit.Linux(cloudinit.Params{
-			InstanceID: id, Hostname: spec.GetHostname(), User: user, Password: password,
+		tpl := spec.GetTemplate()
+		seed, err := cloudinit.ForProfile(tpl.GetGuestProfile(), cloudinit.Params{
+			InstanceID: id, Family: tpl.GetFamily(), Hostname: spec.GetHostname(), User: user, Password: password,
 			SSHKeys: spec.GetSshAuthorizedKeys(), GPUForceProbe: probe,
-		}.WithTemplate(spec.GetTemplate().GetParams()))
+		}.WithTemplate(tpl.GetParams()))
 		if err != nil {
 			return err
 		}
@@ -667,6 +707,9 @@ func memSize(mb int64) string {
 	return fmt.Sprintf("%dM", mb)
 }
 
+// imageExt guesses the boot disk extension from the image format and URL
+// (archive suffixes the image cache unpacks are stripped); qcow2 if unknown.
+// create corrects it with detectExt once the image is fetched.
 func imageExt(url, format string) string {
 	switch format {
 	case "qcow2", "raw", "img", "iso":
@@ -676,6 +719,15 @@ func imageExt(url, format string) string {
 		return "." + format
 	}
 	u := strings.ToLower(url)
+	if i := strings.IndexAny(u, "?#"); i >= 0 {
+		u = u[:i]
+	}
+	for _, a := range []string{".tar.xz", ".tar.gz", ".txz", ".tgz", ".zip", ".xz", ".gz"} {
+		if t, ok := strings.CutSuffix(u, a); ok {
+			u = t
+			break
+		}
+	}
 	for _, e := range []string{".qcow2", ".img", ".raw", ".iso"} {
 		if strings.HasSuffix(u, e) {
 			if e == ".raw" {
@@ -685,6 +737,70 @@ func imageExt(url, format string) string {
 		}
 	}
 	return ".qcow2"
+}
+
+// detectExt returns the boot disk extension for a fetched image from its
+// content: ".qcow2" (qcow2 magic), ".iso" (ISO 9660) or ".img" (anything
+// else is used as a raw disk). "" if the file can't be read.
+func detectExt(path string) string {
+	f, err := os.Open(path)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	head := make([]byte, 4)
+	if _, err := io.ReadFull(f, head); err != nil {
+		return ".img"
+	}
+	if string(head) == "QFI\xfb" {
+		return ".qcow2"
+	}
+	cd := make([]byte, 5)
+	if _, err := f.ReadAt(cd, 0x8001); err == nil && string(cd) == "CD001" {
+		return ".iso"
+	}
+	return ".img"
+}
+
+// setBootExt changes the boot disk extension of a plan (file and bind).
+func (p *containerPlan) setBootExt(d *Driver, ext string) {
+	old := filepath.Ext(p.BootFile)
+	if old == ext || p.BootFile == "" {
+		return
+	}
+	oldBind := d.hostPath(p.BootFile) + ":/boot" + old
+	p.BootFile = strings.TrimSuffix(p.BootFile, old) + ext
+	p.BootImage.Format = strings.TrimPrefix(ext, ".")
+	for i, b := range p.Config.HostConfig.Binds {
+		if b == oldBind {
+			p.Config.HostConfig.Binds[i] = d.hostPath(p.BootFile) + ":/boot" + ext
+		}
+	}
+}
+
+var cpuModelRE = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]*$`)
+
+// cpuModel maps the template param cpu_mode (libvirt names, or a QEMU CPU
+// model) to qemux's CPU_MODEL. QEMU has no "host-model" outside libvirt;
+// on x86_64 its closest portable equivalent is the baseline model qemu64
+// (fewer CPU features, but none of the host passthrough quirks). KVM on
+// arm64 only runs "host".
+func cpuModel(mode string) (string, error) {
+	switch mode {
+	case "host-passthrough":
+		return "host", nil
+	case "maximum":
+		return "max", nil
+	case "host-model":
+		if hostinfo.Arch() == "arm64" {
+			return "host", nil
+		}
+		return "qemu64", nil
+	}
+	if !cpuModelRE.MatchString(mode) {
+		return "", fmt.Errorf("docker-qemu: invalid cpu_mode %q", mode)
+	}
+	return mode, nil
 }
 
 func resolvePrepared(dir, ref string) string {

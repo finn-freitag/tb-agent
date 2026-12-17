@@ -14,6 +14,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
@@ -23,6 +24,9 @@ import (
 )
 
 const name = "lxc"
+
+// nameVM is the name of the VM flavour of this driver (see vm.go).
+const nameVM = "incus-vm"
 
 // Config keys put on every instance created by this driver.
 const (
@@ -109,6 +113,10 @@ type Driver struct {
 	incus *incusClient
 	cores int
 	cpu   driver.CPUMeter
+	// vm: the "incus-vm" flavour (every device is an Incus VM).
+	vm bool
+	// importMu serializes image imports (https images, vm.go).
+	importMu sync.Mutex
 }
 
 func init() {
@@ -128,19 +136,24 @@ func New(env driver.Env, cfg Config) *Driver {
 }
 
 // Name implements driver.Driver.
-func (d *Driver) Name() string { return name }
+func (d *Driver) Name() string {
+	if d.vm {
+		return nameVM
+	}
+	return name
+}
 
 // Capabilities implements driver.Driver.
 func (d *Driver) Capabilities(ctx context.Context) *agentv1.DriverCapabilities {
 	caps := &agentv1.DriverCapabilities{
-		Name:     name,
+		Name:     d.Name(),
 		Families: []string{"linux"},
 		Services: []string{"ssh", "http", "https"},
 		Healthy:  true,
 
 		NetworkPolicies: []string{driver.PolicyInternet, driver.PolicyOffline},
 	}
-	if d.env.GPU != nil && d.env.GPU.RenderNode() != "" {
+	if d.env.GPU != nil && d.env.GPU.RenderNode() != "" && !d.vm { // VMs would need PCI passthrough
 		caps.GpuMode, caps.GpuSlots, caps.GpuFamilies = "render", -1, []string{"linux"} // Incus gpu device (host render node)
 	}
 	if d.cfg.AllowVMs {
@@ -188,13 +201,21 @@ func imageSource(u string, remotes map[string]string) (instanceSource, error) {
 // buildCreate maps a spec to the Incus create request (pure, unit tested).
 func (d *Driver) buildCreate(spec *agentv1.DeviceSpec) (instancesPost, error) {
 	tpl := spec.GetTemplate()
-	source, err := imageSource(tpl.GetImage().GetUrl(), d.cfg.Remotes)
-	if err != nil {
-		return instancesPost{}, err
+	var source instanceSource
+	imported := d.vm && isHTTPImage(tpl.GetImage().GetUrl())
+	if imported {
+		source = instanceSource{Type: "image", Alias: importedAlias(tpl.GetImage())}
+	} else {
+		var err error
+		if source, err = imageSource(tpl.GetImage().GetUrl(), d.cfg.Remotes); err != nil {
+			return instancesPost{}, err
+		}
 	}
 	typ := "container"
 	params := tpl.GetParams()
-	if params["lxc.type"] == "virtual-machine" {
+	if d.vm {
+		typ = "virtual-machine"
+	} else if params["lxc.type"] == "virtual-machine" {
 		if !d.cfg.AllowVMs {
 			return instancesPost{}, errors.New("lxc: virtual machines are not enabled on this node (allow_vms)")
 		}
@@ -206,7 +227,7 @@ func (d *Driver) buildCreate(spec *agentv1.DeviceSpec) (instancesPost, error) {
 		SSHKeys: spec.GetSshAuthorizedKeys(),
 		// images: cloud variants have cloud-init but no SSH server.
 		Packages:     strings.Fields(strings.ReplaceAll(cmpOr(params["lxc.packages"], "openssh-server"), ",", " ")),
-		NoGuestAgent: typ == "container",
+		NoGuestAgent: typ == "container" || d.vm, // Incus VMs have the incus-agent
 	}.WithTemplate(params))
 	if err != nil {
 		return instancesPost{}, err
@@ -220,11 +241,20 @@ func (d *Driver) buildCreate(spec *agentv1.DeviceSpec) (instancesPost, error) {
 	}
 	for k, v := range map[string]string{
 		keyDevice:               spec.DeviceId,
-		keyDriver:               name,
+		keyDriver:               d.Name(),
 		"user.tossbox.template": tpl.GetId(),
-		"cloud-init.user-data":  string(seed.UserData),
 	} {
 		cfg[k] = v
+	}
+	devices := map[string]map[string]string{}
+	if !imported {
+		cfg["cloud-init.user-data"] = string(seed.UserData)
+	}
+	if d.vm {
+		if imported {
+			cfg["security.secureboot"] = "false" // see imageMetadata
+		}
+		vmConfig(params, cfg)
 	}
 	if v := res.GetVcpus(); v > 0 {
 		cfg["limits.cpu"] = fmt.Sprint(v)
@@ -241,13 +271,19 @@ func (d *Driver) buildCreate(spec *agentv1.DeviceSpec) (instancesPost, error) {
 	if s := res.GetStorageGb(); s > 0 {
 		root["size"] = fmt.Sprintf("%dGiB", s)
 	}
+	devices["root"] = root
+	if imported {
+		// A plain cloud image has no Incus integration: cloud-init finds
+		// the NoCloud seed on a CD-ROM (written by Ensure, see seedISO).
+		devices[seedDevice] = map[string]string{"type": "disk", "source": d.seedPath(spec.DeviceId)}
+	}
 	return instancesPost{
 		Name:     driver.DomainName(spec.DeviceId),
 		Type:     typ,
 		Source:   source,
 		Profiles: d.cfg.Profiles,
 		Config:   cfg,
-		Devices:  map[string]map[string]string{"root": root},
+		Devices:  devices,
 		Start:    false,
 	}, nil
 }
@@ -269,6 +305,17 @@ func (d *Driver) Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		policy, err := driver.NetworkPolicy(spec)
 		if err != nil {
 			return err
+		}
+		if d.vm && isHTTPImage(spec.GetTemplate().GetImage().GetUrl()) {
+			if policy == driver.PolicyOffline {
+				return errors.New("incus-vm: the offline network policy needs an Incus image with the incus-agent (incus:<remote>:<alias>), not a plain cloud image")
+			}
+			if err := d.ensureImportedImage(ctx, spec, report); err != nil {
+				return err
+			}
+			if err := d.writeSeed(spec); err != nil {
+				return err
+			}
 		}
 		isolate := d.cfg.IsolatePorts == nil || *d.cfg.IsolatePorts
 		if isolate || policy == driver.PolicyOffline {
@@ -302,8 +349,9 @@ func (d *Driver) Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 			}
 			body.Devices["gpu0"] = map[string]string{"type": "gpu", "gputype": "physical"}
 		}
-		report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Creating container (downloading image if needed)")
+		report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Creating "+map[bool]string{false: "container", true: "VM"}[body.Type == "virtual-machine"]+" (downloading image if needed)")
 		if err := d.incus.create(ctx, body); err != nil {
+			d.removeSeed(spec.DeviceId)
 			return err
 		}
 		inst, err = d.incus.get(ctx, iname)
@@ -345,9 +393,11 @@ func (d *Driver) finishOffline(ctx context.Context, iname string, report driver.
 	deadline := time.Now().Add(d.cfg.OfflineProvisionTimeout)
 	for {
 		done, err := d.incus.fileExists(ctx, iname, "/run/cloud-init/result.json")
-		if err != nil {
+		if err != nil && !d.vm {
 			return err
 		}
+		// VMs answer with an error until the incus-agent in the guest runs.
+		done = done && err == nil
 		if done {
 			break
 		}
@@ -402,6 +452,7 @@ func (d *Driver) Destroy(ctx context.Context, deviceID string) error {
 	iname := driver.DomainName(deviceID)
 	inst, err := d.incus.get(ctx, iname)
 	if errors.Is(err, errNotFound) {
+		d.removeSeed(deviceID)
 		return nil
 	}
 	if err != nil {
@@ -415,6 +466,7 @@ func (d *Driver) Destroy(ctx context.Context, deviceID string) error {
 	if err := d.incus.delete(ctx, iname); err != nil && !errors.Is(err, errNotFound) {
 		return err
 	}
+	d.removeSeed(deviceID)
 	return nil
 }
 
@@ -426,7 +478,7 @@ func (d *Driver) List(ctx context.Context) ([]*agentv1.DeviceStatus, error) {
 	}
 	var out []*agentv1.DeviceStatus
 	for _, in := range all {
-		if in.Config[keyDriver] != name || in.Config[keyDevice] == "" {
+		if in.Config[keyDriver] != d.Name() || in.Config[keyDevice] == "" {
 			continue
 		}
 		st, err := d.Status(ctx, in.Config[keyDevice])
@@ -452,6 +504,9 @@ func (d *Driver) Status(ctx context.Context, deviceID string) (*agentv1.DeviceSt
 	}
 	out.State = mapStatus(st.Status)
 	out.InternalIp = pickIPv4(st)
+	if out.InternalIp == "" && d.vm && out.State == agentv1.DeviceState_DEVICE_STATE_RUNNING {
+		out.InternalIp = d.leaseIP(ctx, driver.DomainName(deviceID))
+	}
 	if root, ok := st.Disk["root"]; ok {
 		out.StorageUsedMb = root.Usage >> 20
 	}
