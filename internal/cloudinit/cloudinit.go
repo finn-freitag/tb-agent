@@ -30,6 +30,10 @@ type Params struct {
 	// NoGuestAgent skips qemu-guest-agent (containers have no virtio port;
 	// enabling it there only blocks cloud-init until systemd times out).
 	NoGuestAgent bool
+	// HyperVGuest installs the Hyper-V integration daemons (KVP, VSS) on
+	// Linux guests where the distribution packages them, so the host can
+	// read the guest's IP address (best effort, needs network at first boot).
+	HyperVGuest bool
 	// Script is an optional shell script run as root once, after packages are
 	// installed (template param cloudinit.script). Output goes to
 	// /var/log/tossbox-setup.log.
@@ -120,6 +124,20 @@ grep -qs '^Include.*sshd_config.d' /etc/ssh/sshd_config || sed -i '1i Include /e
 if ! sshd -T 2>/dev/null | grep -qi '^subsystem sftp'; then printf 'Subsystem sftp internal-sftp\n' >> /etc/ssh/sshd_config.d/00-tossbox.conf; fi
 for s in ssh sshd; do systemctl enable $s 2>/dev/null; systemctl restart $s 2>/dev/null; rc-update add $s 2>/dev/null; rc-service $s restart 2>/dev/null; done; true`
 
+// hypervDaemonsSetup installs hyperv-daemons (Debian, Fedora/RHEL family,
+// Arch: hyperv, openSUSE: hyper-v) or linux-cloud-tools (Ubuntu) and starts
+// the KVP daemon, which reports the guest's IP addresses to Hyper-V. Not a
+// failure if the distribution has no such package (Alpine, NixOS, ...).
+const hypervDaemonsSetup = `. /etc/os-release 2>/dev/null
+case " $ID $ID_LIKE " in
+*" ubuntu "*) apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y linux-cloud-tools-virtual "linux-cloud-tools-$(uname -r)" ;;
+*" debian "*) apt-get update -qq; DEBIAN_FRONTEND=noninteractive apt-get install -y hyperv-daemons ;;
+*" fedora "*|*" rhel "*|*" centos "*) dnf install -y hyperv-daemons ;;
+*" suse "*|*" opensuse "*) zypper -n install hyper-v ;;
+*" arch "*) pacman -Sy --noconfirm hyperv ;;
+esac >/var/log/tossbox-hyperv-daemons.log 2>&1
+for u in hv-kvp-daemon hv_kvp_daemon hv-vss-daemon hv_vss_daemon; do systemctl enable --now --no-block $u 2>/dev/null; done; true`
+
 // Linux builds a cloud-init seed: hostname, default user with password and
 // sudo, SSH keys, password SSH login and the QEMU guest agent.
 func Linux(p Params) (Seed, error) {
@@ -143,6 +161,9 @@ func Linux(p Params) (Seed, error) {
 	if !p.NoGuestAgent {
 		pkgs = append(pkgs, "qemu-guest-agent")
 		runcmd = append(runcmd, []string{"sh", "-c", "systemctl enable --now --no-block qemu-guest-agent 2>/dev/null || true"})
+	}
+	if p.HyperVGuest {
+		runcmd = append(runcmd, []string{"sh", "-c", hypervDaemonsSetup})
 	}
 	// rsync: file transfers / project uploads over SSH (same package name
 	// on all common distributions).
