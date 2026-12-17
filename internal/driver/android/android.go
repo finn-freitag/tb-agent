@@ -1,9 +1,11 @@
-// Package android implements the "android" driver with two sub-backends:
+// Package android implements the "android" driver with three sub-backends:
 //
 //   - redroid: Android in a privileged Docker container (redroid/redroid
 //     images). adb listens on <container IP>:5555.
 //   - cuttlefish: Google's Cuttlefish virtual device (KVM), launched with
 //     launch_cvd from a Cuttlefish host package, one instance per device.
+//   - emulator: the official Android Emulator (AVD) from the Android SDK,
+//     e.g. with Google Play system images, one process per device.
 //
 // The backend is chosen by the device param "backend", else the template
 // param "android.backend", else the node config's default_backend.
@@ -52,13 +54,17 @@ const (
 //	      host_package_dir: /opt/cuttlefish/host   # contains bin/launch_cvd
 //	      images_dir: /opt/cuttlefish/images       # default system images (template param cuttlefish.images_dir overrides)
 //	      max_instances: 4
+//	    emulator:
+//	      enabled: false
+//	      accept_android_sdk_license: false   # true: download SDK packages
 type Config struct {
 	DefaultBackend string           `yaml:"default_backend"`
 	Redroid        RedroidConfig    `yaml:"redroid"`
 	Cuttlefish     CuttlefishConfig `yaml:"cuttlefish"`
+	Emulator       EmulatorConfig   `yaml:"emulator"`
 }
 
-// backend is implemented by redroid and cuttlefish.
+// backend is implemented by redroid, cuttlefish and emulator.
 type backend interface {
 	name() string
 	health(ctx context.Context) error
@@ -90,9 +96,9 @@ func init() {
 	})
 }
 
-// New creates the driver. If neither backend is explicitly enabled, redroid is enabled.
+// New creates the driver. If no backend is explicitly enabled, redroid is enabled.
 func New(env driver.Env, cfg Config) (*Driver, error) {
-	if !cfg.Redroid.Enabled && !cfg.Cuttlefish.Enabled {
+	if !cfg.Redroid.Enabled && !cfg.Cuttlefish.Enabled && !cfg.Emulator.Enabled {
 		cfg.Redroid.Enabled = true
 	}
 	d := &Driver{cfg: cfg, env: env, backends: map[string]backend{}}
@@ -106,11 +112,17 @@ func New(env driver.Env, cfg Config) (*Driver, error) {
 		}
 		d.backends["cuttlefish"] = cf
 	}
+	if cfg.Emulator.Enabled {
+		d.backends["emulator"] = newEmulator(env, cfg.Emulator)
+	}
 	if d.cfg.DefaultBackend == "" {
-		if cfg.Redroid.Enabled {
+		switch {
+		case cfg.Redroid.Enabled:
 			d.cfg.DefaultBackend = "redroid"
-		} else {
+		case cfg.Cuttlefish.Enabled:
 			d.cfg.DefaultBackend = "cuttlefish"
+		default:
+			d.cfg.DefaultBackend = "emulator"
 		}
 	}
 	if _, ok := d.backends[d.cfg.DefaultBackend]; !ok {
@@ -152,13 +164,12 @@ func (d *Driver) Capabilities(ctx context.Context) *agentv1.DriverCapabilities {
 	sort.Strings(caps.Services)
 	caps.Healthy = len(caps.Backends) > 0
 	caps.Message = strings.Join(problems, "; ")
-	if _, ok := d.backends["redroid"]; ok && slices.Contains(caps.Backends, "redroid") {
-		caps.NetworkPolicies = []string{driver.PolicyInternet, driver.PolicyOffline}
-		if d.env.GPU != nil && d.env.GPU.RenderNode() != "" {
-			caps.GpuMode, caps.GpuSlots, caps.GpuFamilies = "render", -1, []string{"android"}
-		}
-	} else {
-		caps.NetworkPolicies = []string{driver.PolicyInternet}
+	caps.NetworkPolicies = []string{driver.PolicyInternet}
+	if d.offlineBackend(caps.Backends) {
+		caps.NetworkPolicies = append(caps.NetworkPolicies, driver.PolicyOffline)
+	}
+	if slices.Contains(caps.Backends, "redroid") && d.env.GPU != nil && d.env.GPU.RenderNode() != "" {
+		caps.GpuMode, caps.GpuSlots, caps.GpuFamilies = "render", -1, []string{"android"}
 	}
 	return caps
 }
@@ -194,10 +205,30 @@ func (d *Driver) Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 	if err != nil {
 		return err
 	}
-	if b.name() != "redroid" && (spec.GetNetworkPolicy() == driver.PolicyOffline || driver.WantsGPU(spec)) {
-		return fmt.Errorf("the %s backend supports neither the offline network policy nor GPU sharing", b.name())
+	if b.name() != "redroid" && driver.WantsGPU(spec) {
+		return fmt.Errorf("the %s backend does not support GPU sharing", b.name())
+	}
+	if spec.GetNetworkPolicy() == driver.PolicyOffline && !d.offlineBackend([]string{b.name()}) {
+		return fmt.Errorf("the %s backend does not support the offline network policy on this node", b.name())
 	}
 	return b.ensure(ctx, spec, report)
+}
+
+// offlineBackend reports whether one of the named backends can run
+// offline devices (redroid: internal Docker network; emulator: own
+// network namespace, needs root on Linux).
+func (d *Driver) offlineBackend(names []string) bool {
+	for _, n := range names {
+		switch b := d.backends[n].(type) {
+		case *redroid:
+			return true
+		case *emulator:
+			if b.offlineSupported() {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Destroy implements driver.Driver.
@@ -246,8 +277,9 @@ func (d *Driver) Status(ctx context.Context, id string) (*agentv1.DeviceStatus, 
 	return &agentv1.DeviceStatus{DeviceId: id, State: agentv1.DeviceState_DEVICE_STATE_DESTROYED}, nil
 }
 
-// ServiceEndpoint implements driver.EndpointResolver (Cuttlefish serves adb
-// and VNC on per-instance host ports; redroid uses <container IP>:<port>).
+// ServiceEndpoint implements driver.EndpointResolver (Cuttlefish and the
+// emulator serve adb on per-instance host ports; redroid uses
+// <container IP>:<port>).
 func (d *Driver) ServiceEndpoint(ctx context.Context, id, service string) (string, bool) {
 	for _, b := range d.sortedBackends() {
 		if ep, ok := b.serviceEndpoint(ctx, id, service); ok {
