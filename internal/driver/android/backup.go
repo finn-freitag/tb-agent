@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"syscall"
 
 	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
 
@@ -92,10 +91,10 @@ func (e *emulator) createBackup(id string, b driver.Backup, progress func(string
 	if e.running(id) {
 		p := e.pid(id)
 		progress("Pausing device")
-		if err := syscall.Kill(-p, syscall.SIGSTOP); err != nil {
+		if err := groupStop(p); err != nil {
 			return fmt.Errorf("pause device: %w", err)
 		}
-		defer syscall.Kill(-p, syscall.SIGCONT)
+		defer groupCont(p)
 	}
 	total := fsutil.Usage(src)
 	return fsutil.CopyTree(src, avdBackupDir(b), func(done int64) {

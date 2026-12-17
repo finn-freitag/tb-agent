@@ -14,7 +14,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 
 	"github.com/finn-freitag/tb-agent/internal/driver"
@@ -374,7 +373,7 @@ func startProcess(dir string, env []string, bin string, args []string, log strin
 	cmd.Dir = dir
 	cmd.Env = append(cleanEnv(), env...)
 	cmd.Stdout, cmd.Stderr = lf, lf
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
+	setSession(cmd)
 	if err := cmd.Start(); err != nil {
 		return 0, err
 	}
@@ -407,7 +406,7 @@ func (e *emulator) pid(id string) int {
 // running reports whether the device's emulator process is alive.
 func (e *emulator) running(id string) bool {
 	p := e.pid(id)
-	if p <= 0 || syscall.Kill(p, 0) != nil {
+	if p <= 0 || !pidAlive(p) {
 		return false
 	}
 	// Guard against pid reuse (Linux; elsewhere the signal check must do).
@@ -533,16 +532,16 @@ func (e *emulator) terminate(id string, grace time.Duration) error {
 	}
 	p := e.pid(id)
 	// A stopped (paused) group must continue to handle SIGTERM.
-	_ = syscall.Kill(-p, syscall.SIGCONT)
+	groupCont(p)
 	if grace > 0 {
-		_ = syscall.Kill(-p, syscall.SIGTERM)
+		groupTerm(p)
 		deadline := time.Now().Add(grace)
 		for e.running(id) && time.Now().Before(deadline) {
 			time.Sleep(250 * time.Millisecond)
 		}
 	}
 	if e.running(id) {
-		_ = syscall.Kill(-p, syscall.SIGKILL)
+		groupKill(p)
 		for i := 0; i < 20 && e.running(id); i++ {
 			time.Sleep(250 * time.Millisecond)
 		}
