@@ -44,6 +44,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/hostinfo"
+	"github.com/finn-freitag/tb-agent/internal/winsec"
 )
 
 // Config is the drivers.hyperv section of node.yaml.
@@ -546,6 +547,9 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 
 	// 3. Seed.
 	report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Creating VM")
+	if err := d.protectPath(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(d.vmDir(id), 0o755); err != nil {
 		return err
 	}
@@ -595,6 +599,17 @@ func (d *Driver) create(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 	}
 	d.log.Info("device created", "device", id, "template", tpl.GetId())
 	return nil
+}
+
+// protectPath restricts the driver's path (seed ISOs with passwords, VM
+// disks) to SYSTEM and Administrators. Hyper-V adds the ACEs its VM worker
+// processes need to the files it attaches (VHDX, ISO) itself. A no-op
+// outside Windows.
+func (d *Driver) protectPath() error {
+	if err := os.MkdirAll(d.cfg.Path, 0o755); err != nil {
+		return err
+	}
+	return winsec.Protect(d.cfg.Path)
 }
 
 // ensureSwitch creates the managed NAT switch if nat_subnet is configured.

@@ -14,6 +14,7 @@ import (
 
 	"github.com/finn-freitag/tb-agent/internal/agent"
 	"github.com/finn-freitag/tb-agent/internal/config"
+	"github.com/finn-freitag/tb-agent/internal/winsec"
 )
 
 const serviceName = "tb-agent"
@@ -38,6 +39,12 @@ func runService(cfgPath string) int {
 		return fail(err)
 	}
 	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return fail(err)
+	}
+	// At every start: data_dir (client key, devices.json with passwords,
+	// licenses.json, seed ISOs) and the config must not be readable by
+	// local users, whatever %ProgramData% hands down.
+	if err := winsec.Protect(cfg.DataDir, cfgPath); err != nil {
 		return fail(err)
 	}
 	lf, err := os.OpenFile(filepath.Join(cfg.DataDir, "tb-agent.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
@@ -131,7 +138,16 @@ func installService(cfgPath string) error {
 	if cfgPath, err = filepath.Abs(cfgPath); err != nil {
 		return err
 	}
-	if _, err := config.Load(cfgPath); err != nil {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return err
+	}
+	// Before the service exists and starts: restrict state and config to
+	// SYSTEM and Administrators.
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return err
+	}
+	if err := winsec.Protect(cfg.DataDir, cfgPath); err != nil {
 		return err
 	}
 	m, err := mgr.Connect()

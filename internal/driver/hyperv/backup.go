@@ -178,6 +178,9 @@ func (d *Driver) ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir
 		return err
 	}
 	progress("Creating VM")
+	if err := d.protectPath(); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(d.vmDir(id), 0o755); err != nil {
 		return err
 	}

@@ -48,4 +48,4 @@ drivers:
 
 ## Windows service
 
-`tb-agent service install` runs the agent as a Windows service (LocalSystem has the needed rights). Defaults for `data_dir` and the config are below `%ProgramData%\tb-agent`.
+`tb-agent service install` runs the agent as a Windows service (LocalSystem has the needed rights). Defaults for `data_dir` and the config are below `%ProgramData%\tb-agent`. `%ProgramData%` is readable by every local user, so the agent (at `service install`, at every start, also for interactive `tb-agent run`) replaces the ACL of `data_dir` and the config file with a protected DACL granting full control to SYSTEM and Administrators only (client key, `devices.json` with device passwords, `licenses.json`, node config). The same is applied to the driver's `path` (seed ISOs contain passwords); Hyper-V adds the per-VM ACEs it needs to the VHDX and ISO files it attaches. If you put `data_dir` or `path` on another volume, the agent still restricts them; do not grant Users access afterwards.
