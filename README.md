@@ -10,6 +10,7 @@ One agent runs per host (a homelab server, a spare PC, a Mac mini, a Pi with pho
 | `docker-qemu` | one container per VM (QEMU in Docker, e.g. dockur/windows) | Linux + Docker | tested (Linux + Windows guests) |
 | `lxc` | Linux system containers via Incus | Linux + Incus | tested with Incus 6.0 |
 | `android` | redroid / Cuttlefish | Linux | redroid tested; Cuttlefish unit tested |
+| `proxmox` | QEMU VMs on Proxmox VE via its REST API (Linux, Windows) | any (API client) | unit tested with a fake API, untested on real PVE |
 | `orchard` | macOS VMs via Orchard/Tart (2 per Mac) | macOS | see `internal/driver/orchard` |
 | `usb-phone` | physical phones over USB | Linux/macOS | see `internal/driver/usbphone` |
 
