@@ -542,10 +542,13 @@ func (d *Driver) watchFirewall() {
 		}
 		d.adoptTaps()
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		known := d.net.baselined()
 		if created, err := d.net.ensureFirewall(ctx); err != nil {
 			d.log.Warn("firewall check failed", "err", err)
-		} else if created {
+		} else if created && known {
 			d.log.Warn("firewall rules were missing or changed, recreated")
+		} else if created {
+			d.log.Info("firewall rules installed again (first check of this agent run)")
 		}
 		cancel()
 	}

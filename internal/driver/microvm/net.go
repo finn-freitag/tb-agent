@@ -231,6 +231,14 @@ func (n *hostNet) setsMatch(ctx context.Context) bool {
 	return len(gotOff) == wantOff && len(gotGuests) == wantGuests
 }
 
+// baselined reports whether this run has installed the ruleset (and so can
+// tell changes from its own state).
+func (n *hostNet) baselined() bool {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	return n.ruleHash != ""
+}
+
 // ensureFirewall (re)creates the ruleset if it is missing, was changed
 // (rules, or the offline/guest sets differ from the registered TAPs),
 // enables IPv4 forwarding and opens Docker's FORWARD chain for device
@@ -301,6 +309,8 @@ func (n *hostNet) createTap(ctx context.Context, tap string, host, guest netip.A
 	// Best effort: no IPv6 on the host side (no link-local, no router
 	// advertisements); the firewall drops IPv6 from devices anyway.
 	_ = os.WriteFile("/proc/sys/net/ipv6/conf/"+tap+"/disable_ipv6", []byte("1\n"), 0o644)
+	// Registry and sets change together, under the lock ensureFirewall
+	// verifies them with.
 	n.mu.Lock()
 	if n.taps == nil {
 		n.taps = map[string]tapInfo{}
@@ -308,8 +318,9 @@ func (n *hostNet) createTap(ctx context.Context, tap string, host, guest netip.A
 	info := n.taps[tap]
 	info.Guest = guest
 	n.taps[tap] = info
+	_, err := n.run(ctx, "", "nft", "add", "element", "inet", nftTable, nftGuestSet, "{", tap, ".", guest.String(), "}")
 	n.mu.Unlock()
-	if _, err := n.run(ctx, "", "nft", "add", "element", "inet", nftTable, nftGuestSet, "{", tap, ".", guest.String(), "}"); err != nil {
+	if err != nil {
 		n.deleteTap(ctx, tap)
 		return fmt.Errorf("allow guest address: %w", err)
 	}
@@ -320,11 +331,11 @@ func (n *hostNet) deleteTap(ctx context.Context, tap string) {
 	n.mu.Lock()
 	info := n.taps[tap]
 	delete(n.taps, tap)
-	n.mu.Unlock()
 	_, _ = n.run(ctx, "", "nft", "delete", "element", "inet", nftTable, nftOfflineSet, "{", tap, "}")
 	if info.Guest.IsValid() {
 		_, _ = n.run(ctx, "", "nft", "delete", "element", "inet", nftTable, nftGuestSet, "{", tap, ".", info.Guest.String(), "}")
 	}
+	n.mu.Unlock()
 	_, _ = n.run(ctx, "", "ip", "link", "del", tap)
 }
 
@@ -346,13 +357,13 @@ func (n *hostNet) track(tap string, guest netip.Addr, offline bool) {
 // setOffline adds or removes the TAP from the offline set.
 func (n *hostNet) setOffline(ctx context.Context, tap string, offline bool) error {
 	n.mu.Lock()
+	defer n.mu.Unlock()
 	if n.taps == nil {
 		n.taps = map[string]tapInfo{}
 	}
 	info := n.taps[tap]
 	info.Offline = offline
 	n.taps[tap] = info
-	n.mu.Unlock()
 	if offline {
 		_, err := n.run(ctx, "", "nft", "add", "element", "inet", nftTable, nftOfflineSet, "{", tap, "}")
 		return err
