@@ -233,6 +233,28 @@ const OpenBSDLabel = "tbseed"
 
 var openbsdUser = regexp.MustCompile(`^[a-z_][a-z0-9_-]{0,30}$`)
 
+var hostLabel = regexp.MustCompile(`^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$`)
+
+// ValidHostname checks a hostname (RFC 1123: dot separated labels of letters,
+// digits and hyphens). The seed builders quote their values anyway; the agent
+// calls this before it asks a driver to provision a device, as defense in
+// depth (the dashboard validates hostnames too, the agent doesn't rely on
+// that). Empty is allowed (the guest keeps its own).
+func ValidHostname(h string) error {
+	if h == "" {
+		return nil
+	}
+	if len(h) > 253 {
+		return fmt.Errorf("cloudinit: hostname too long")
+	}
+	for _, l := range strings.Split(h, ".") {
+		if !hostLabel.MatchString(l) {
+			return fmt.Errorf("cloudinit: invalid hostname %q", h)
+		}
+	}
+	return nil
+}
+
 // oneLine rejects values that would spill into further lines of a seed file.
 func oneLine(field, v string) error {
 	if strings.ContainsAny(v, "\r\n\x00") {

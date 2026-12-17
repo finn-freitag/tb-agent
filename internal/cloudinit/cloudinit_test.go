@@ -241,3 +241,16 @@ func TestSeedNetworkConfig(t *testing.T) {
 		t.Fatalf("iso files: %v", names)
 	}
 }
+
+func TestHostnameValidation(t *testing.T) {
+	for _, h := range []string{"box", "tb-it-d1", "a.b.example.com", "A1", ""} {
+		if err := ValidHostname(h); err != nil {
+			t.Errorf("%q: %v", h, err)
+		}
+	}
+	for _, h := range []string{"-x", "x-", "a b", "a;rm -rf /", "a\nb", "a$(id)", "a'b", "a..b", ".a", "a.", "\u00fcber", strings.Repeat("a", 64), "a`b`"} {
+		if ValidHostname(h) == nil {
+			t.Errorf("%q accepted", h)
+		}
+	}
+}

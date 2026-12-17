@@ -17,6 +17,7 @@ import (
 
 	"github.com/finn-freitag/tb-agent/internal/adbkey"
 	"github.com/finn-freitag/tb-agent/internal/artifact"
+	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 )
 
@@ -522,7 +523,12 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 		if fresh {
 			report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Provisioning")
 		}
-		err := drv.Ensure(ctx, spec, report)
+		// Defense in depth: the hostname goes into seeds (meta-data, shell
+		// and PowerShell scripts of the guest).
+		err := cloudinit.ValidHostname(spec.GetHostname())
+		if err == nil {
+			err = drv.Ensure(ctx, spec, report)
+		}
 		m.mu.Lock()
 		d.busy = false
 		if err != nil && errors.Is(err, artifact.ErrTokenRejected) {

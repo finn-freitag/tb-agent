@@ -1,10 +1,19 @@
 package agent
 
 import (
+	"context"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
+
+	agentv1 "github.com/finn-freitag/tb-proto/gen/agent/v1"
+	"google.golang.org/protobuf/proto"
+
+	"github.com/finn-freitag/tb-agent/internal/driver"
 )
 
 func TestRestoreStemIsPerDevice(t *testing.T) {
@@ -40,4 +49,29 @@ func TestCleanTransfersDropsStalePartials(t *testing.T) {
 			t.Errorf("%s: exists=%v, want %v", n, err == nil, want)
 		}
 	}
+}
+
+func TestInvalidHostnameNeverReachesTheDriver(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	drv := newArtFake()
+	m := NewManager(log, map[string]driver.Driver{"artfake": drv}, nopLicenses{}, newStore(t.TempDir()), NewForwarder("127.0.0.1", nil, log))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if err := m.Start(ctx); err != nil {
+		t.Fatal(err)
+	}
+	spec := &agentv1.DeviceSpec{DeviceId: "h1", Driver: "artfake", Revision: 1, Hostname: "a'; rm -rf /; '", Power: agentv1.PowerState_POWER_STATE_RUNNING,
+		Template:  &agentv1.TemplateSpec{Id: "debian", Family: "linux", Readiness: "none"},
+		Resources: &agentv1.Resources{Vcpus: 1, RamMb: 512, StorageGb: 10}}
+	m.Apply(spec)
+	st := waitStatus(t, m, "h1", "failed", func(s *agentv1.DeviceStatus) bool {
+		return s.State == agentv1.DeviceState_DEVICE_STATE_FAILED
+	})
+	if !strings.Contains(st.Message, "hostname") || drv.fromTpl != 0 {
+		t.Fatalf("status %v, created %d", st, drv.fromTpl)
+	}
+	good := proto.Clone(spec).(*agentv1.DeviceSpec)
+	good.Revision, good.Hostname = 2, "box-1"
+	m.Apply(good)
+	waitStatus(t, m, "h1", "running", func(s *agentv1.DeviceStatus) bool { return s.State == agentv1.DeviceState_DEVICE_STATE_RUNNING })
 }
