@@ -365,12 +365,12 @@ func (d *Driver) Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 	switch spec.Power {
 	case agentv1.PowerState_POWER_STATE_STOPPED:
 		if running {
-			return d.incus.setState(ctx, iname, "stop", int(d.cfg.StopTimeout.Seconds()), false)
+			return d.setPower(ctx, iname, "stop", int(d.cfg.StopTimeout.Seconds()), "Stopped")
 		}
 	default:
 		if !running {
 			report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Starting")
-			if err := d.incus.setState(ctx, iname, "start", 0, false); err != nil {
+			if err := d.setPower(ctx, iname, "start", 0, "Running"); err != nil {
 				return err
 			}
 		}
@@ -379,6 +379,21 @@ func (d *Driver) Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 		}
 	}
 	return nil
+}
+
+// setPower starts or stops an instance. Incus may do the same on its own at
+// that moment (e.g. when its daemon restarts) and then refuses the request;
+// that's no error if the instance has the wanted status.
+func (d *Driver) setPower(ctx context.Context, iname, action string, timeout int, want string) error {
+	err := d.incus.setState(ctx, iname, action, timeout, false)
+	if err == nil {
+		return nil
+	}
+	if inst, gerr := d.incus.get(ctx, iname); gerr == nil && strings.EqualFold(inst.Status, want) {
+		d.log().Info("instance already has the wanted status", "instance", iname, "status", want, "err", err)
+		return nil
+	}
+	return err
 }
 
 // keyOffline marks containers with the offline policy that still have to

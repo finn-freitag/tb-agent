@@ -95,6 +95,9 @@ type fakeIncus struct {
 	networks  map[string]bool
 	patched   map[string]map[string]string // devices of the last PATCH
 	restarts  int
+	// onSetState (called with mu held) may change the instance and refuse
+	// a state change with the returned error.
+	onSetState func(in *instance, action string) string
 }
 
 func (f *fakeIncus) async(w http.ResponseWriter) {
@@ -220,6 +223,13 @@ func (f *fakeIncus) handler(t *testing.T) http.Handler {
 		}
 		var body struct{ Action string }
 		json.NewDecoder(r.Body).Decode(&body)
+		if f.onSetState != nil {
+			if msg := f.onSetState(in, body.Action); msg != "" {
+				w.WriteHeader(400)
+				json.NewEncoder(w).Encode(map[string]any{"type": "error", "error": msg, "error_code": 400})
+				return
+			}
+		}
 		switch body.Action {
 		case "start":
 			in.Status = "Running"
@@ -307,6 +317,41 @@ func TestLifecycle(t *testing.T) {
 	bad := New(driver.Env{}, Config{Socket: filepath.Join(t.TempDir(), "nope.sock")})
 	if c := bad.Capabilities(ctx); c.Healthy || c.Message == "" {
 		t.Fatal("expected unhealthy")
+	}
+}
+
+// Incus itself may start or stop an instance between the agent's status
+// check and its own request, which then fails although all is well.
+func TestEnsurePowerRace(t *testing.T) {
+	fi := &fakeIncus{instances: map[string]*instance{}}
+	d := New(driver.Env{}, Config{Socket: newFakeServer(t, fi)})
+	ctx := context.Background()
+	report := func(agentv1.DeviceState, string) {}
+	on, off := spec(), spec()
+	off.Power = agentv1.PowerState_POWER_STATE_STOPPED
+	if err := d.Ensure(ctx, off, report); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, reached, msg string
+		spec               *agentv1.DeviceSpec
+		ok                 bool
+	}{
+		{"start fails", "Stopped", "start broken", on, false},
+		{"start raced", "Running", "The instance is already running", on, true},
+		{"stop fails", "Running", "stop broken", off, false},
+		{"stop raced", "Stopped", "The instance is already stopped", off, true},
+	} {
+		calls := 0
+		fi.onSetState = func(in *instance, _ string) string {
+			calls++
+			in.Status = c.reached
+			return c.msg
+		}
+		err := d.Ensure(ctx, c.spec, report)
+		if calls != 1 || (err == nil) != c.ok || (err != nil && !strings.Contains(err.Error(), c.msg)) {
+			t.Errorf("%s: err %v, %d state changes", c.name, err, calls)
+		}
 	}
 }
 

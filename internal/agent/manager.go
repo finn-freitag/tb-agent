@@ -544,6 +544,7 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 		}
 		if err != nil {
 			m.log.Error("ensure failed", "device", d.id, "err", err)
+			d.ensured = false // the retry has to call Ensure again
 			m.failLocked(d, err.Error())
 			m.mu.Unlock()
 			return false
