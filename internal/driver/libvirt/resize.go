@@ -109,6 +109,13 @@ func (d *Driver) Resize(ctx context.Context, spec *agentv1.DeviceSpec, req drive
 	return nil
 }
 
+func setDeviceMeta(lv *golibvirt.Libvirt, dom golibvirt.Domain, md *deviceMeta, flags golibvirt.DomainModificationImpact) error {
+	if err := lv.DomainSetMetadata(dom, int32(golibvirt.DomainMetadataElement), golibvirt.OptString{md.element()}, golibvirt.OptString{"tossbox"}, golibvirt.OptString{metadataNS}, flags); err != nil {
+		return fmt.Errorf("set metadata: %w", err)
+	}
+	return nil
+}
+
 func (d *Driver) resizeCPURAM(lv *golibvirt.Libvirt, dom golibvirt.Domain, ld *liveDomain, res *agentv1.Resources, live bool) error {
 	cur := appliedFromDomain(ld)
 	maxVCPUs := max(ld.VCPU.Value, ld.VCPU.Current)
@@ -168,10 +175,10 @@ func (d *Driver) resizeCPURAM(lv *golibvirt.Libvirt, dom golibvirt.Domain, ld *l
 			return fmt.Errorf("set cpu cap: %w", err)
 		}
 		if ld.Metadata.Device != nil {
-			md := ld.Metadata.Device
-			el := fmt.Sprintf(`<device id='%s' hostname='%s' template='%s' family='%s' cpu_cap='%d'/>`, x(md.ID), x(md.Hostname), x(md.Template), x(md.Family), res.GetCpuCapPercent())
-			if err := lv.DomainSetMetadata(dom, int32(golibvirt.DomainMetadataElement), golibvirt.OptString{el}, golibvirt.OptString{"tossbox"}, golibvirt.OptString{metadataNS}, golibvirt.DomainModificationImpact(flags)); err != nil {
-				return fmt.Errorf("set metadata: %w", err)
+			md := *ld.Metadata.Device
+			md.CPUCap = res.GetCpuCapPercent()
+			if err := setDeviceMeta(lv, dom, &md, golibvirt.DomainModificationImpact(flags)); err != nil {
+				return err
 			}
 		}
 	}

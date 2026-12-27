@@ -14,6 +14,7 @@
 package libvirt
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
@@ -37,6 +38,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/hostinfo"
+	"github.com/finn-freitag/tb-agent/internal/pubnet"
 	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
@@ -383,6 +385,10 @@ func (d *Driver) Ensure(ctx context.Context, spec *agentv1.DeviceSpec, report dr
 			return lv.DomainResume(dom)
 		}
 		if !running {
+			// Only while stopped: the public NIC and the guest's network config.
+			if err := d.updatePublicNetwork(lv, dom, spec); err != nil {
+				return err
+			}
 			report(agentv1.DeviceState_DEVICE_STATE_PROVISIONING, "Booting")
 			if err := lv.DomainCreate(dom); err != nil {
 				return fmt.Errorf("libvirt: start %s: %w", name, err)
@@ -516,7 +522,6 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	}
 
 	// 3. Seed ISO.
-	_, password := driver.Credentials(spec)
 	productKey := ""
 	if family == "windows" {
 		if productKey, err = d.env.Licenses.Resolve(spec.DeviceId, spec.GetLicense()); err != nil {
@@ -524,26 +529,9 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 		}
 	}
 	isoPath := ""
+	mac := pubnet.MAC(spec.DeviceId, "internal")
 	if tpl.GetGuestProfile() != "none" { // "none": the guest isn't provisioned (e.g. ChromeOS)
-		seed, err := cloudinit.ForProfile(tpl.GetGuestProfile(), cloudinit.Params{
-			InstanceID: spec.DeviceId,
-			Family:     family,
-			Hostname:   spec.Hostname,
-			User:       tpl.GetDefaultUser(),
-			Password:   password,
-			SSHKeys:    spec.GetSshAuthorizedKeys(),
-			ProductKey: productKey,
-
-			GPUForceProbe: d.forceProbeID(host.vf),
-		}.WithTemplate(tpl.GetParams()))
-		if err != nil {
-			return golibvirt.Domain{}, err
-		}
-		iso, err := seed.ISO()
-		if err != nil {
-			return golibvirt.Domain{}, err
-		}
-		if isoPath, err = d.uploadVolume(lv, pool, isoName(spec.DeviceId), "raw", int64(len(iso)), strings.NewReader(string(iso)), nil); err != nil {
+		if isoPath, err = d.uploadSeed(lv, pool, spec, productKey, host.vf, guestNetwork(spec, mac)); err != nil {
 			return golibvirt.Domain{}, err
 		}
 	}
@@ -551,6 +539,8 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	// 4. Domain.
 	p := d.domainParams(spec, host, diskPath, isoPath)
 	p.BasePath, p.BaseFormat = basePath, baseFormat
+	p.MAC, p.NetCfg = mac, netCfgMode(spec)
+	p.setPublic(spec)
 	domXML, err := renderDomain(p)
 	if err != nil {
 		return golibvirt.Domain{}, err
@@ -561,6 +551,34 @@ func (d *Driver) create(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv
 	}
 	d.log.Info("device defined", "device", spec.DeviceId, "hostname", spec.Hostname, "template", tpl.GetId())
 	return dom, nil
+}
+
+// uploadSeed builds the device's seed ISO and stores it in the pool,
+// replacing an existing one.
+func (d *Driver) uploadSeed(lv *golibvirt.Libvirt, pool golibvirt.StoragePool, spec *agentv1.DeviceSpec, productKey, vf string, network []byte) (string, error) {
+	tpl := spec.GetTemplate()
+	_, password := driver.Credentials(spec)
+	seed, err := cloudinit.ForProfile(tpl.GetGuestProfile(), cloudinit.Params{
+		InstanceID: spec.DeviceId,
+		Family:     tpl.GetFamily(),
+		Hostname:   spec.Hostname,
+		User:       tpl.GetDefaultUser(),
+		Password:   password,
+		SSHKeys:    spec.GetSshAuthorizedKeys(),
+		ProductKey: productKey,
+
+		GPUForceProbe:  d.forceProbeID(vf),
+		NetworkUpdates: true,
+	}.WithTemplate(tpl.GetParams()))
+	if err != nil {
+		return "", err
+	}
+	seed.NetworkConfig = network
+	iso, err := seed.ISO()
+	if err != nil {
+		return "", err
+	}
+	return d.uploadVolume(lv, pool, isoName(spec.DeviceId), "raw", int64(len(iso)), bytes.NewReader(iso), nil)
 }
 
 // guestArch is the libvirt arch of guests on this node.
@@ -854,7 +872,7 @@ func (d *Driver) status(lv *golibvirt.Libvirt, dom golibvirt.Domain, deviceID st
 		s.State = agentv1.DeviceState_DEVICE_STATE_PENDING
 	}
 	if s.State == agentv1.DeviceState_DEVICE_STATE_RUNNING {
-		s.InternalIp = d.ipOf(lv, dom)
+		s.InternalIp = d.ipOf(lv, dom, deviceID)
 		// RSS of the QEMU process: what the VM really takes from the host.
 		if stats, err := lv.DomainMemoryStats(dom, uint32(golibvirt.DomainMemoryStatNr), 0); err == nil {
 			for _, m := range stats {
@@ -879,14 +897,16 @@ func (d *Driver) status(lv *golibvirt.Libvirt, dom golibvirt.Domain, deviceID st
 	return s, nil
 }
 
-func (d *Driver) ipOf(lv *golibvirt.Libvirt, dom golibvirt.Domain) string {
+func (d *Driver) ipOf(lv *golibvirt.Libvirt, dom golibvirt.Domain, deviceID string) string {
+	pubMAC := pubnet.MAC(deviceID, "public")
 	for _, src := range []golibvirt.DomainInterfaceAddressesSource{golibvirt.DomainInterfaceAddressesSrcLease, golibvirt.DomainInterfaceAddressesSrcAgent} {
 		ifaces, err := lv.DomainInterfaceAddresses(dom, uint32(src), 0)
 		if err != nil {
 			continue
 		}
 		for _, ifc := range ifaces {
-			if ifc.Name == "lo" {
+			// The public NIC isn't the device's internal address.
+			if ifc.Name == "lo" || (len(ifc.Hwaddr) > 0 && strings.EqualFold(ifc.Hwaddr[0], pubMAC)) {
 				continue
 			}
 			for _, a := range ifc.Addrs {

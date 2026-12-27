@@ -15,6 +15,7 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/finn-freitag/tb-agent/internal/gpu"
+	"github.com/finn-freitag/tb-agent/internal/pubnet"
 )
 
 // Config is the parsed node config.
@@ -29,7 +30,10 @@ type Config struct {
 	// Loopback and the host's own addresses always work.
 	AllowedSources []string `yaml:"allowed_sources"`
 	// GPU configures GPU sharing (render node, SR-IOV virtual functions).
-	GPU          gpu.Config             `yaml:"gpu"`
+	GPU gpu.Config `yaml:"gpu"`
+	// PublicAddresses lets devices have routed public IPv4/IPv6 addresses.
+	PublicAddresses pubnet.Config `yaml:"public_addresses"`
+
 	Limits       Limits                 `yaml:"limits"`
 	Drivers      map[string]yaml.Node   `yaml:"drivers"`
 	LicensePools map[string]LicensePool `yaml:"license_pools"`
@@ -114,6 +118,9 @@ func (c *Config) normalize() error {
 	}
 	if c.GPU.SRIOV.PF != "" && !gpu.ValidPCI(c.GPU.SRIOV.PF) {
 		errs = append(errs, fmt.Sprintf("gpu.sriov.pf %q is not a PCI address like 0000:00:02.0", c.GPU.SRIOV.PF))
+	}
+	if err := c.PublicAddresses.Validate(); err != nil {
+		errs = append(errs, err.Error())
 	}
 	for _, v := range c.GPU.SRIOV.VFs {
 		if !gpu.ValidPCI(v) {

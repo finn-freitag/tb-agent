@@ -33,6 +33,12 @@ type domainParams struct {
 	DiskBus, NetModel, Video string
 	Network, Bridge          string
 	IsolatePorts             bool
+	// MAC of the internal NIC ("" = libvirt picks one).
+	MAC string
+	// PublicMAC / PublicTap: the NIC for public addresses ("" = none).
+	PublicMAC, PublicTap string
+	// NetCfg / Net: see deviceMeta.
+	NetCfg, Net string
 	// EFI boots non-Windows guests with UEFI (secure boot off).
 	EFI bool
 	// VirGL: paravirtual 3D on the host GPU (egl-headless + virtio-gpu-gl).
@@ -92,12 +98,12 @@ func x(s string) string {
 	return strings.ReplaceAll(b.String(), "'", "&apos;")
 }
 
-var domainTmpl = template.Must(template.New("domain").Funcs(template.FuncMap{"x": x}).Parse(`<domain type='kvm'>
+var domainTmpl = template.Must(template.New("domain").Funcs(template.FuncMap{"x": x, "publicNIC": publicNICXML}).Parse(`<domain type='kvm'>
   <name>{{x .Name}}</name>
   <title>{{x .Title}}</title>
   <description>Tossbox device {{x .DeviceID}} ({{x .TemplateID}})</description>
   <metadata>
-    <tossbox:device xmlns:tossbox='` + metadataNS + `' id='{{x .DeviceID}}' hostname='{{x .Hostname}}' template='{{x .TemplateID}}' family='{{x .Family}}' cpu_cap='{{.CPUCap}}'/>
+    <tossbox:device xmlns:tossbox='` + metadataNS + `' id='{{x .DeviceID}}' hostname='{{x .Hostname}}' template='{{x .TemplateID}}' family='{{x .Family}}' cpu_cap='{{.CPUCap}}' netcfg='{{x .NetCfg}}' net='{{x .Net}}'/>
   </metadata>
   <memory unit='MiB'>{{.MemoryMax}}</memory>
   <currentMemory unit='MiB'>{{.MemoryMB}}</currentMemory>
@@ -222,6 +228,9 @@ var domainTmpl = template.Must(template.New("domain").Funcs(template.FuncMap{"x"
 {{- if .Bridge}}
     <interface type='bridge'>
       <source bridge='{{x .Bridge}}'/>
+      {{- if .MAC}}
+      <mac address='{{x .MAC}}'/>
+      {{- end}}
       <model type='{{x .NetModel}}'/>
       {{- if .IsolatePorts}}
       <port isolated='yes'/>
@@ -230,11 +239,17 @@ var domainTmpl = template.Must(template.New("domain").Funcs(template.FuncMap{"x"
 {{- else}}
     <interface type='network'>
       <source network='{{x .Network}}'/>
+      {{- if .MAC}}
+      <mac address='{{x .MAC}}'/>
+      {{- end}}
       <model type='{{x .NetModel}}'/>
       {{- if .IsolatePorts}}
       <port isolated='yes'/>
       {{- end}}
     </interface>
+{{- end}}
+{{- if .PublicTap}}
+    {{publicNIC .PublicTap .PublicMAC .NetModel}}
 {{- end}}
     <serial type='pty'>
       <target port='0'/>
@@ -297,17 +312,33 @@ func renderDomain(p domainParams) (string, error) {
 	return b.String(), nil
 }
 
+// deviceMeta is the <tossbox:device> metadata element.
+type deviceMeta struct {
+	ID       string `xml:"id,attr"`
+	Hostname string `xml:"hostname,attr"`
+	Template string `xml:"template,attr"`
+	Family   string `xml:"family,attr"`
+	CPUCap   int32  `xml:"cpu_cap,attr"`
+	// NetCfg says how the guest's network is configured: "seed" (cloud-init
+	// applies the seed's network-config on every boot), "manual" (the agent
+	// can't) or "" (a device of an older agent).
+	NetCfg string `xml:"netcfg,attr"`
+	// Net identifies the public network configuration the guest has from its
+	// last start on ("" = none).
+	Net string `xml:"net,attr"`
+}
+
+// element renders the metadata for DomainSetMetadata.
+func (m *deviceMeta) element() string {
+	return fmt.Sprintf(`<device id='%s' hostname='%s' template='%s' family='%s' cpu_cap='%d' netcfg='%s' net='%s'/>`,
+		x(m.ID), x(m.Hostname), x(m.Template), x(m.Family), m.CPUCap, x(m.NetCfg), x(m.Net))
+}
+
 // liveDomain is the subset of the domain XML we read back.
 type liveDomain struct {
 	UUID     string `xml:"uuid"`
 	Metadata struct {
-		Device *struct {
-			ID       string `xml:"id,attr"`
-			Hostname string `xml:"hostname,attr"`
-			Template string `xml:"template,attr"`
-			Family   string `xml:"family,attr"`
-			CPUCap   int32  `xml:"cpu_cap,attr"`
-		} `xml:"https://github.com/finn-freitag/tossbox/xmlns/device/v1 device"`
+		Device *deviceMeta `xml:"https://github.com/finn-freitag/tossbox/xmlns/device/v1 device"`
 	} `xml:"metadata"`
 	Memory struct {
 		Unit  string `xml:"unit,attr"`
@@ -377,6 +408,9 @@ type liveDomain struct {
 			Model struct {
 				Type string `xml:"type,attr"`
 			} `xml:"model"`
+			Target struct {
+				Dev string `xml:"dev,attr"`
+			} `xml:"target"`
 		} `xml:"interface"`
 	} `xml:"devices"`
 }

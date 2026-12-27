@@ -42,6 +42,9 @@ type Params struct {
 	// Intel GPU VF that the guest's xe driver only binds with force_probe
 	// (platforms not officially supported by xe). Empty = nothing to do.
 	GPUForceProbe string
+	// NetworkUpdates lets cloud-init apply the seed's network-config on every
+	// boot instead of only the first one, so that it can be changed later.
+	NetworkUpdates bool
 }
 
 // TemplateExtras reads the generic cloud-init template params:
@@ -195,6 +198,9 @@ func Linux(p Params) (Seed, error) {
 	}
 	if len(files) > 0 {
 		cfg["write_files"] = files
+	}
+	if p.NetworkUpdates {
+		cfg["updates"] = map[string]any{"network": map[string]any{"when": []string{"boot-new-instance", "boot"}}}
 	}
 	body, err := yaml.Marshal(cfg)
 	if err != nil {

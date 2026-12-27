@@ -31,6 +31,15 @@ listen_address: 0.0.0.0
 #   sriov:
 #     pf: "0000:00:02.0"
 
+# Public addresses: give VMs routed IPv4/IPv6 addresses from pools defined in
+# the dashboard, e.g. from your own AS (see docs/public-addresses.md; needs
+# root and the host network, in a container also privileged: true).
+# public_addresses:
+#   enabled: true
+#   # uplink: eth0             # for on-link pools (default: interface of the default route)
+#   # route_table: 100         # traffic from public addresses uses this table (e.g. a tunnel)
+#   # deny_nets: [2001:db8:1::/48]   # extra networks devices must not reach (your LAN's global IPv6 prefix!)
+
 # Caps for all devices on this node together (other services need resources too).
 limits:
   ram: 16G

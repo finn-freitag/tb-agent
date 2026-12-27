@@ -19,6 +19,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/artifact"
 	"github.com/finn-freitag/tb-agent/internal/cloudinit"
 	"github.com/finn-freitag/tb-agent/internal/driver"
+	"github.com/finn-freitag/tb-agent/internal/pubnet"
 )
 
 // EndpointResolver: see driver.EndpointResolver.
@@ -79,6 +80,9 @@ type device struct {
 	resizeErr     string
 	resizeRetryAt time.Time
 	createdRes    *agentv1.Resources
+
+	// publicState is the guest side of the public addresses.
+	publicState driver.PublicNetworkState
 }
 
 // Manager reconciles desired device specs with the drivers.
@@ -92,6 +96,8 @@ type Manager struct {
 	gpu interface {
 		Prune(keep func(deviceID string) bool) []string
 	}
+	// public owns the node side of public addresses (nil in tests).
+	public *pubnet.Manager
 	// adbKey answers adb AUTH challenges in readiness checks (nil = none).
 	adbKey *adbkey.Key
 	// backupDir holds device backups (default <data_dir>/backups).
@@ -135,8 +141,16 @@ func (m *Manager) Start(ctx context.Context) error {
 		d.spec, d.deleting, d.pwRev = p.Spec, p.Deleting, p.PasswordRevision
 		d.restoreRev, d.restoreErr = p.RestoreRevision, p.RestoreError
 		d.createdRes = p.CreatedResources
+		if !p.Deleting && m.public != nil {
+			// All of them before the first sync: running devices keep their
+			// routes and firewall across agent restarts.
+			m.public.Set(id, p.Spec.GetPublicNetwork())
+		}
 	}
 	m.mu.Unlock()
+	if m.public != nil {
+		go m.public.Run(ctx)
+	}
 	listed := true
 	for name, drv := range m.drivers {
 		list, err := drv.List(ctx)
@@ -241,6 +255,7 @@ func (m *Manager) withBackupsLocked(d *device, st *agentv1.DeviceStatus) *agentv
 	if d.applied != nil {
 		st.AppliedResources = proto.Clone(d.applied).(*agentv1.Resources)
 	}
+	st.PublicNetwork = m.publicStatusLocked(d)
 	return st
 }
 
@@ -359,7 +374,8 @@ func (m *Manager) setStatusLocked(d *device, st *agentv1.DeviceStatus) {
 		old.PasswordRevision != st.PasswordRevision || old.PasswordError != st.PasswordError ||
 		!backupsEqual(old.Backups, st.Backups) || old.RestoreRevision != st.RestoreRevision || old.RestoreError != st.RestoreError ||
 		!capturesEqual(old.ImageCaptures, st.ImageCaptures) || !slices.Equal(old.TokenRejectedArtifacts, st.TokenRejectedArtifacts) ||
-		!proto.Equal(old.AppliedResources, st.AppliedResources) || old.ResourcesPending != st.ResourcesPending || old.ResizeError != st.ResizeError {
+		!proto.Equal(old.AppliedResources, st.AppliedResources) || old.ResourcesPending != st.ResourcesPending || old.ResizeError != st.ResizeError ||
+		!proto.Equal(old.PublicNetwork, st.PublicNetwork) {
 		m.emitLocked(st)
 		d.usageSent = time.Now()
 		return
@@ -496,6 +512,9 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 		m.mu.Unlock()
 		m.fwd.Remove(d.id)
 		err := drv.Destroy(ctx, d.id)
+		if err == nil {
+			err = m.applyPublic(ctx, d.id, nil)
+		}
 		m.mu.Lock()
 		defer m.mu.Unlock()
 		d.busy = false
@@ -526,8 +545,19 @@ func (m *Manager) step(ctx context.Context, d *device) bool {
 		// Defense in depth: the hostname goes into seeds (meta-data, shell
 		// and PowerShell scripts of the guest).
 		err := cloudinit.ValidHostname(spec.GetHostname())
+		// Firewall and released addresses first: a starting device is never
+		// unfiltered, and a removed address is gone even if Ensure fails.
+		if perr := m.applyPublic(ctx, d.id, spec); perr != nil {
+			m.log.Warn("public addresses", "device", d.id, "err", perr)
+		}
 		if err == nil {
 			err = drv.Ensure(ctx, spec, report)
+		}
+		if err == nil && spec.GetPublicNetwork() != nil {
+			// The device's TAP exists now if it was started.
+			if perr := m.applyPublic(ctx, d.id, spec); perr != nil {
+				m.log.Warn("public addresses", "device", d.id, "err", perr)
+			}
 		}
 		m.mu.Lock()
 		d.busy = false
@@ -700,6 +730,8 @@ func (m *Manager) refresh(ctx context.Context, d *device) {
 		st.Message = "Booting"
 	}
 
+	public := publicState(ctx, drv, spec)
+
 	var rules []Rule
 	if st.State == agentv1.DeviceState_DEVICE_STATE_RUNNING && spec != nil {
 		for _, svc := range spec.Services {
@@ -746,6 +778,7 @@ func (m *Manager) refresh(ctx context.Context, d *device) {
 	}
 	d.readyAt = readyAt
 	d.everReady = everReady
+	d.publicState = public
 	m.setStatusLocked(d, st)
 	if spec != nil && d.ensured && (powerMismatch(spec, st) || m.passwordPendingLocked(d) || m.backupsPendingLocked(d)) {
 		m.kickLocked(d)

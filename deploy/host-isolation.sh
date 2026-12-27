@@ -21,6 +21,10 @@
 # tb-incus-off) get no forwarding at all and only DHCP from the node (no DNS),
 # on top of what Docker/libvirt/Incus already enforce for them.
 #
+# Public addresses (node.yaml public_addresses) don't use these bridges: the
+# agent filters their interfaces (tbp*) itself, in the nftables table
+# "inet tossbox_public".
+#
 # Environment: TOSSBOX_BRIDGES (default "tb-docker virbr0 incusbr0"),
 #              TOSSBOX_OFFLINE_BRIDGES (default "tb-docker-off tb-virt-off tb-incus-off"),
 #              TOSSBOX_ALLOW_V4 / TOSSBOX_ALLOW_V6: destinations to allow

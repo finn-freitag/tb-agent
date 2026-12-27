@@ -104,6 +104,8 @@ Requirements on the host: libvirt with QEMU/KVM, a libvirt network (default `def
 
 **Networking:** the VM's IP comes from the libvirt network's DHCP leases, or the guest agent when using `bridge`. The agent forwards public ports to `<vm ip>:<internal port>`. Each VM's bridge port is isolated (`<port isolated='yes'/>`, `isolate_ports: true` by default), so VMs on the same network can't reach each other.
 
+**Public addresses:** with `public_addresses.enabled`, VMs can get real, routed IPv4/IPv6 addresses (e.g. from your own AS) on a second NIC, with a firewall per device that is edited in the dashboard. See [docs/public-addresses.md](docs/public-addresses.md).
+
 ## File transfer
 
 Linux devices provisioned with cloud-init get `rsync` and an SFTP subsystem (`internal-sftp` if the image configures none), so `scp -r`, `sftp` and `rsync -e ssh` work for uploading projects and downloading results. Windows devices (OpenSSH) support `scp` and `sftp`, not rsync. Tested through the public gateway, upload and download with identical checksums.

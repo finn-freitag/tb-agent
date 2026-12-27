@@ -228,6 +228,29 @@ type Resizer interface {
 	Resize(ctx context.Context, spec *agentv1.DeviceSpec, req ResizeRequest) error
 }
 
+// PublicNetworkState is how far a device's guest side matches its
+// DeviceSpec.public_network.
+type PublicNetworkState struct {
+	// RestartRequired: the public NIC or the guest's network configuration is
+	// updated when the device is stopped and started.
+	RestartRequired bool
+	// ManualConfig: the user has to configure the addresses in the guest;
+	// Message says why.
+	ManualConfig bool
+	Message      string
+}
+
+// PublicNetworker is implemented by drivers that can give devices a public
+// NIC (DriverCapabilities.public_addresses): a second NIC whose host side is
+// a TAP named pubnet.TapName(device id), present while the device runs. The
+// core owns the node side (routes, firewall; internal/pubnet). In Ensure the
+// driver creates the NIC and configures the guest with the addresses of
+// spec.public_network; on existing devices before it starts them.
+type PublicNetworker interface {
+	PublicNetworkSupported() bool
+	PublicNetworkState(ctx context.Context, spec *agentv1.DeviceSpec) (PublicNetworkState, error)
+}
+
 // Credentials returns the user and password of the spec's first service
 // that has a password (the template's default user if no service names one).
 func Credentials(spec *agentv1.DeviceSpec) (user, password string) {

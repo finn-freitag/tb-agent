@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/finn-freitag/tb-agent/internal/driver"
 	"github.com/finn-freitag/tb-agent/internal/fsutil"
+	"github.com/finn-freitag/tb-agent/internal/pubnet"
 	"github.com/finn-freitag/tb-agent/internal/qimg"
 )
 
@@ -69,6 +71,11 @@ type vmMeta struct {
 	// NVRAM / TPMState: the files are part of the backup.
 	NVRAM    bool `json:"nvram,omitempty"`
 	TPMState bool `json:"tpm_state,omitempty"`
+	// MAC of the internal NIC, NetCfg and Net (see deviceMeta): kept when the
+	// device moves to another node, its guest refers to them.
+	MAC    string `json:"mac,omitempty"`
+	NetCfg string `json:"netcfg,omitempty"`
+	Net    string `json:"net,omitempty"`
 }
 
 const (
@@ -114,6 +121,7 @@ func metaFromDomain(ld *liveDomain) *vmMeta {
 	m := &vmMeta{Version: 1, Arch: ld.OS.Type.Arch, Machine: genericMachine(ld.OS.Type.Machine), Firmware: fwBIOS, DiskBus: ld.DiskBus()}
 	if ld.Metadata.Device != nil {
 		m.Family = ld.Metadata.Device.Family
+		m.NetCfg, m.Net = ld.Metadata.Device.NetCfg, ld.Metadata.Device.Net
 	}
 	if ld.UEFI() {
 		m.Firmware = fwUEFI
@@ -124,6 +132,7 @@ func metaFromDomain(ld *liveDomain) *vmMeta {
 	m.TPM = len(ld.Devices.TPMs) > 0
 	if len(ld.Devices.Interfaces) > 0 {
 		m.NetModel = ld.Devices.Interfaces[0].Model.Type
+		m.MAC = ld.Devices.Interfaces[0].MAC.Address
 	}
 	if len(ld.Devices.Video) > 0 {
 		m.Video = ld.Devices.Video[0].Model.Type
@@ -558,12 +567,12 @@ func (d *Driver) ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir
 	} else if !golibvirt.IsNotFound(err) {
 		return err
 	}
-	return d.createFromBackup(ctx, lv, spec, dir, meta, progress)
+	return d.createFromBackup(ctx, lv, spec, dir, meta, info.GetSourceDeviceId() == spec.DeviceId, progress)
 }
 
 // createFromBackup defines a new domain around a backup's disk and
 // firmware state: no template image, no seed ISO.
-func (d *Driver) createFromBackup(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv1.DeviceSpec, dir string, meta *vmMeta, progress func(string)) error {
+func (d *Driver) createFromBackup(ctx context.Context, lv *golibvirt.Libvirt, spec *agentv1.DeviceSpec, dir string, meta *vmMeta, sameDevice bool, progress func(string)) error {
 	host, err := d.prepareHost(lv, spec)
 	if err != nil {
 		return err
@@ -585,6 +594,18 @@ func (d *Driver) createFromBackup(ctx context.Context, lv *golibvirt.Libvirt, sp
 	}
 	p := d.domainParams(spec, host, diskPath, "")
 	applyMeta(&p, meta)
+	p.MAC, p.NetCfg = pubnet.MAC(spec.DeviceId, "internal"), netCfgManual
+	if sameDevice {
+		// Moved: the guest keeps its network configuration.
+		if _, err := net.ParseMAC(meta.MAC); err == nil {
+			p.MAC = meta.MAC
+		}
+		p.NetCfg = meta.NetCfg
+	}
+	p.setPublic(spec)
+	if sameDevice && p.NetCfg != netCfgManual {
+		p.Net = meta.Net // updated before the first start if it differs
+	}
 	if p.Windows && meta.Firmware != fwBIOS {
 		// A product key (pool lease) belongs to the device, even if the
 		// guest already has one activated from the backup.

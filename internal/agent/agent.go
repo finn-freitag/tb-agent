@@ -5,6 +5,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"os"
@@ -23,6 +24,7 @@ import (
 	"github.com/finn-freitag/tb-agent/internal/hostinfo"
 	"github.com/finn-freitag/tb-agent/internal/images"
 	"github.com/finn-freitag/tb-agent/internal/licenses"
+	"github.com/finn-freitag/tb-agent/internal/pubnet"
 )
 
 // Agent wires everything together.
@@ -88,6 +90,7 @@ func New(cfg *config.Config, log *slog.Logger) (*Agent, error) {
 	a.fwd = NewForwarder(cfg.ListenAddress, a.sources, log.With("component", "forward"))
 	a.mgr = NewManager(log.With("component", "reconciler"), a.drivers, lic, newStore(cfg.DataDir), a.fwd)
 	a.mgr.gpu = gpus
+	a.mgr.public = pubnet.New(cfg.PublicAddresses, log.With("component", "public-addresses"))
 	a.mgr.adbKey = adbKey
 	arts := artifact.NewClient(a.artifactsClient, log.With("component", "artifacts"))
 	a.mgr.artifacts = arts
@@ -127,6 +130,7 @@ func (a *Agent) capabilities(ctx context.Context) *agentv1.Capabilities {
 		LicensePools: a.licenses.Pools(),
 		LocalImages:  a.images.Local(),
 	}
+	publicErr := a.mgr.public.Supported(ctx)
 	for _, name := range a.cfg.DriverNames() {
 		dc := a.drivers[name].Capabilities(ctx)
 		if dc == nil {
@@ -143,6 +147,15 @@ func (a *Agent) capabilities(ctx context.Context) *agentv1.Capabilities {
 		}
 		if c, ok := a.drivers[name].(driver.ImageCapturer); ok && c.ImageCaptureSupported() {
 			dc.ImageCapture = true
+		}
+		if p, ok := a.drivers[name].(driver.PublicNetworker); ok && p.PublicNetworkSupported() {
+			dc.PublicAddresses = publicErr == nil
+			if publicErr != nil && !errors.Is(publicErr, pubnet.ErrDisabled) {
+				if dc.Message != "" {
+					dc.Message += "; "
+				}
+				dc.Message += publicErr.Error()
+			}
 		}
 		if r, ok := a.drivers[name].(driver.Resizer); ok {
 			if rc := r.ResizeCapabilities(); rc != nil && (rc.CpuRam || rc.CpuRamLive || rc.Disk || rc.DiskLive) {
