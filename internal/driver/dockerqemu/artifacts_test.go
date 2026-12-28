@@ -165,3 +165,28 @@ func TestImportRefusesBackingFile(t *testing.T) {
 		t.Fatalf("capture: %v", err)
 	}
 }
+
+// Cloud images are often qcow2 files named *.img: the device's boot disk is
+// then boot.qcow2, and a restore into a new device must find it.
+func TestImportIntoNewDeviceKeepsBootDiskExtension(t *testing.T) {
+	fd := &fakeDocker{containers: map[string]*dockerapi.ContainerInfo{}}
+	srv := httptest.NewServer(fd.handler())
+	defer srv.Close()
+	dir := t.TempDir()
+	bdir := t.TempDir()
+	os.MkdirAll(filepath.Join(bdir, "files", "storage"), 0o700)
+	writeQcow2(t, filepath.Join(bdir, "files", "boot.qcow2"), "")
+	d := New(driver.Env{DataDir: dir}, Config{})
+	d.docker = dockerapi.NewWithHTTPClient(srv.URL, srv.Client())
+	spec := &agentv1.DeviceSpec{DeviceId: "d1", Resources: &agentv1.Resources{Vcpus: 1, RamMb: 1024},
+		Template: &agentv1.TemplateSpec{Family: "linux", GuestProfile: "cloud-init",
+			Image:  &agentv1.ImageSpec{Url: "docker://qemux/qemu:latest", Format: "container"},
+			Params: map[string]string{"docker_qemu.boot_image": "https://x/noble-server-cloudimg-amd64.img"}}}
+	if err := d.ImportBackup(context.Background(), spec, bdir, &agentv1.ArtifactInfo{}, func(string) {}); err != nil {
+		t.Fatal(err)
+	}
+	binds := strings.Join(fd.created.HostConfig.Binds, " ")
+	if !strings.Contains(binds, "boot.qcow2:/boot.qcow2") || strings.Contains(binds, "boot.img") {
+		t.Fatalf("binds: %s", binds)
+	}
+}
