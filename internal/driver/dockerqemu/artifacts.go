@@ -132,6 +132,12 @@ func (d *Driver) ImportBackup(ctx context.Context, spec *agentv1.DeviceSpec, dir
 		}
 	}
 	if p.BootFile != "" {
+		// plan() ran before the device dir existed and guessed the extension
+		// from the image URL; the backup keeps the one detected from the
+		// content (a cloud image *.img is usually qcow2).
+		if f := bootFile(devDir); f != "" {
+			p.setBootExt(d, filepath.Ext(f))
+		}
 		if _, err := os.Stat(p.BootFile); err != nil {
 			return fmt.Errorf("docker-qemu: the backup has no %s (made from another template?)", filepath.Base(p.BootFile))
 		}
